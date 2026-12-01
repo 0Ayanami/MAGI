@@ -4,6 +4,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import shutil
@@ -13,7 +14,7 @@ from urllib.parse import quote
 import google_crc32c
 
 
-ROOT = Path(__file__).resolve().parents[1] / "data/mem/checkpoints"
+ROOT = Path(os.environ.get("VOLO_CHECKPOINT_ROOT", Path(__file__).resolve().parents[1] / "data/mem/checkpoints"))
 PREFIX = "checkpoints/pi05_libero/"
 BUCKET = "https://storage.googleapis.com"
 
