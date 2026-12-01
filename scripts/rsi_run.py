@@ -134,6 +134,9 @@ def trial(batch, row, frozen, args, commands, env, key):
         events = [json.loads(line) for line in event_log.read_text(encoding="utf-8").splitlines()]
         if any(event["type"] == "cloud_error" for event in events):
             raise RuntimeError("Cloud API request failed during rollout")
+        responses = [event for event in events if event["type"] == "cloud_response"]
+        if not responses or any(event["served_model"] != args.model for event in responses):
+            raise RuntimeError("Cloud API responses did not confirm the frozen model")
         if not any(event["type"] == "skill_dispatch" for event in events):
             raise RuntimeError("Missing actual policy dispatch log")
         result["status"] = "complete"
@@ -176,7 +179,17 @@ def main():
     for arm in "ABCD":
         if digest(batch / "configs" / f"{arm}.json") != frozen["policies"][arm]:
             parser.error(f"Configuration was modified after freeze: {arm}")
-    for item in read_json(stage / "checkpoints/manifest.json"):
+    manifest = stage / "checkpoints/manifest.json"
+    pinned = batch / "checkpoint_expected.json"
+    if digest(pinned) != frozen["checkpoint_archive_manifest_sha256"]:
+        parser.error("Registered checkpoint manifest differs from the freeze record")
+    fields = ("name", "generation", "size", "md5Hash", "crc32c")
+    def signatures(path):
+        return sorted(tuple(item.get(field) for field in fields) for item in read_json(path))
+
+    if signatures(manifest) != signatures(pinned):
+        parser.error("Downloaded checkpoint manifest differs from the registered generation")
+    for item in read_json(manifest):
         path = checkpoint / item["name"].removeprefix("checkpoints/pi05_libero/")
         if path.stat().st_size != int(item["size"]):
             parser.error(f"Checkpoint object has an unexpected size: {path}")
@@ -207,9 +220,8 @@ def main():
         "PYTHONUNBUFFERED": "1", "VOLO_QWEN_NONTHINKING": "1", "IMAGEIO_FFMPEG_EXE": "/usr/bin/ffmpeg",
     }
     commands = [
-        [str(stage / "openpi-env/bin/python"), str(openpi / "scripts/serve_policy.py"), "--port",
-         str(args.policy_port), "policy:checkpoint", "--policy.config=pi05_libero",
-         f"--policy.dir={checkpoint}"],
+        [str(stage / "openpi-env/bin/python"), "scripts/rsi_policy.py", "--port",
+         str(args.policy_port), "--checkpoint", str(checkpoint)],
         [py, "-m", "vlm_orchestrator.cli", "--env", "libero", "--mode", "subgoal",
          "--failure-monitor", "vlm", "--recovery-mode", "replan", "--check-interval", "40",
          "--subgoal-timeout", "9999", "--vlm-model", args.model, "--vlm-base-url", args.base_url,
@@ -220,7 +232,7 @@ def main():
          "--score-placements", "--camera-calibration", "--rsi-audit"],
     ]
     frozen |= {"openpi_rev": OPENPI_REV, "libero_rev": LIBERO_REV, "policy_seed": 0,
-               "checkpoint_manifest_sha256": digest(stage / "checkpoints/manifest.json")}
+               "checkpoint_manifest_sha256": digest(manifest)}
     def interrupt(_signum, _frame):
         raise RuntimeError("Operator or connection interrupted the attempt")
 

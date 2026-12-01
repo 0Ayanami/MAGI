@@ -1,24 +1,31 @@
 """Fetch the public pi05_libero checkpoint and verify each GCS object."""
 
 import base64
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
-from pathlib import Path
-import subprocess
 import shutil
+import signal
+import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
+from pathlib import Path
 from urllib.parse import quote
 
 import google_crc32c
-
 
 ROOT = Path(os.environ.get("VOLO_CHECKPOINT_ROOT", Path(__file__).resolve().parents[1] / "data/mem/checkpoints"))
 PREFIX = "checkpoints/pi05_libero/"
 BUCKET = "https://storage.googleapis.com"
 WORKERS = int(os.environ.get("VOLO_CHECKPOINT_WORKERS", "8"))
 MIN_FREE_BYTES = int(os.environ.get("VOLO_CHECKPOINT_MIN_FREE_BYTES", "0"))
+SOURCE = os.environ.get("VOLO_CHECKPOINT_SOURCE", "gcs")
+MIRROR_ENDPOINTS = (
+    "https://hf-mirror.com/ryanhoangt/pi05_libero/resolve/d67f3402666f323311f357b8f6dd4383415e12af",
+    "https://hf-mirror.com/bf-jeon/pi05_libero/resolve/e1bc28051fadb6d86b9ea9a3125fc819337391f3",
+)
+BLOCK_SIZE = (2 if SOURCE == "mirror" else 16) << 20
 
 
 def check_space(required=0):
@@ -27,14 +34,49 @@ def check_space(required=0):
 
 
 def fetch_range(job):
-    url, offset, end, chunk = job
-    check_space((end - offset + 1) * WORKERS)
-    headers = subprocess.check_output(["curl", "-fsSL", "--retry", "3", "--connect-timeout", "20",
-                                       "--max-time", "240", "--range", f"{offset}-{end}",
-                                       "-D", "-", "-o", str(chunk), url]).decode()
-    if (f"bytes {offset}-{end}/" not in headers.lower() or chunk.stat().st_size != end-offset+1):
-        raise RuntimeError(f"Invalid range response at {offset}")
-    return chunk
+    urls, offset, end, size, chunk = job
+    retry = ["--retry", "3", "--connect-timeout", "20", "--max-time", "240"]
+    if SOURCE == "mirror":
+        retry = ["--connect-timeout", "5", "--max-time", "30"]
+    error = None
+    for url in urls:
+        try:
+            headers = subprocess.check_output([
+                "curl", "-fsSL", *retry, "--range", f"{offset}-{end}",
+                "-D", "-", "-o", str(chunk), url,
+            ]).decode()
+            expected_range = f"content-range: bytes {offset}-{end}/{size}"
+            if (
+                expected_range not in {line.strip().lower() for line in headers.splitlines()}
+                or chunk.stat().st_size != end - offset + 1
+            ):
+                raise ValueError("Invalid HTTP Content-Range or byte count")
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            error = exc
+        else:
+            return chunk
+    raise RuntimeError(f"Could not read checkpoint bytes {offset}-{end}") from error
+
+
+def append_ranges(item, partial, offset, size):
+    with tempfile.TemporaryDirectory(dir=partial.parent) as scratch:
+        jobs = (
+            (range_urls(item, start), start, min(start + BLOCK_SIZE, size) - 1, size, Path(scratch) / str(start))
+            for start in range(offset, size, BLOCK_SIZE)
+        )
+        with ThreadPoolExecutor(max_workers=WORKERS) as pool, partial.open("ab") as dest:
+            while window := list(islice(jobs, WORKERS)):
+                # A chunk is briefly present in both the scratch area and the partial file.
+                check_space(sum(job[2] - job[1] + 1 for job in window) + BLOCK_SIZE)
+                for chunk in pool.map(fetch_range, window):
+                    with chunk.open("rb") as source:
+                        shutil.copyfileobj(source, dest)
+                    chunk.unlink()
+                dest.flush()
+                completed = dest.tell()
+                if completed // (128 << 20) != offset // (128 << 20):
+                    print(f"Downloaded {item['name']} {completed}/{size} bytes", flush=True)
+                offset = completed
 
 
 def download(item):
@@ -49,17 +91,12 @@ def download(item):
         url = f"{BUCKET}/openpi-assets/{quote(key)}?generation={item['generation']}"
         offset = partial.stat().st_size if partial.exists() else 0
         if size < 8 << 20:
-            subprocess.run(["curl", "-fsSL", "--retry", "3", url, "-o", str(partial)], check=True)
+            subprocess.run([
+                "curl", "-fsSL", "--retry", "3", "--connect-timeout", "10", "--max-time", "40",
+                url, "-o", str(partial),
+            ], check=True)
         else:
-            block = 16 << 20
-            with tempfile.TemporaryDirectory(dir=target.parent) as scratch:
-                jobs = ((range_url(item, start), start, min(start+block, size)-1, Path(scratch)/str(start))
-                        for start in range(offset, size, block))
-                with ThreadPoolExecutor(max_workers=WORKERS) as pool, partial.open("ab") as dest:
-                    for chunk in pool.map(fetch_range, jobs):
-                        with chunk.open("rb") as src:
-                            shutil.copyfileobj(src, dest)
-                        chunk.unlink()
+            append_ranges(item, partial, offset, size)
     source = target if target.exists() else partial
     checksum = hashlib.md5() if "md5Hash" in item else google_crc32c.Checksum()
     with source.open("rb") as stream:
@@ -73,18 +110,30 @@ def download(item):
     print(f"Verified {key} ({size} bytes)", flush=True)
 
 
-def range_url(item, offset):
+def range_urls(item, offset):
     if WORKERS <= 8:
         endpoint = f"{BUCKET}/openpi-assets/{quote(item['name'])}"
-        return f"{endpoint}?generation={item['generation']}&offset={offset}"
-    endpoints = (
-        f"https://openpi-assets.storage.googleapis.com/{quote(item['name'])}?generation={item['generation']}",
-        item["mediaLink"],
+        gcs = f"{endpoint}?generation={item['generation']}"
+    else:
+        endpoints = (
+            f"https://openpi-assets.storage.googleapis.com/{quote(item['name'])}?generation={item['generation']}",
+            item["mediaLink"],
+        )
+        gcs = endpoints[(offset >> 24) % len(endpoints)]
+    gcs += f"&offset={offset}"
+    if SOURCE == "gcs":
+        return (gcs,)
+    suffix = quote(item["name"].removeprefix(PREFIX))
+    preferred = (offset // BLOCK_SIZE) % len(MIRROR_ENDPOINTS)
+    mirror_urls = tuple(
+        f"{endpoint}/{suffix}" for endpoint in MIRROR_ENDPOINTS[preferred:] + MIRROR_ENDPOINTS[:preferred]
     )
-    return endpoints[(offset >> 24) % len(endpoints)] + f"&offset={offset}"
+    return (*mirror_urls, gcs)
 
 
-if __name__ == "__main__":
+def main():
+    if not 1 <= WORKERS <= 16 or MIN_FREE_BYTES < 0 or SOURCE not in ("gcs", "mirror"):
+        raise ValueError("Specify 1–16 checkpoint workers, a nonnegative disk reserve, and source gcs or mirror")
     url = f"{BUCKET}/storage/v1/b/openpi-assets/o?prefix={quote(PREFIX)}"
     listing = json.loads(subprocess.check_output(["curl", "-fsSL", "--retry", "3", url]))
     if listing.get("nextPageToken"):
@@ -94,8 +143,22 @@ if __name__ == "__main__":
     for item in listing["items"]:
         target = ROOT / item["name"].removeprefix("checkpoints/")
         existing = target if target.exists() else target.with_name(target.name + ".part")
-        remaining += int(item["size"]) - (existing.stat().st_size if existing.exists() else 0)
-    check_space(remaining + (32 << 20))
+        remaining += max(0, int(item["size"]) - (existing.stat().st_size if existing.exists() else 0))
+    check_space(remaining + BLOCK_SIZE)
     for item in listing["items"]:
         download(item)
-    (ROOT / "manifest.json").write_text(json.dumps(listing["items"], indent=2))
+    temporary = ROOT / "manifest.json.part"
+    temporary.write_text(json.dumps(listing["items"], indent=2))
+    temporary.replace(ROOT / "manifest.json")
+
+
+def interrupt(_signum, _frame):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        main()
+    except KeyboardInterrupt:
+        raise SystemExit("Checkpoint download interrupted. Verified files and partial prefix retained.")
