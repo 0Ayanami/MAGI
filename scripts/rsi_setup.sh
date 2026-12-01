@@ -42,10 +42,19 @@ case "$mode" in
             'numpy<2' h5py==3.16.0 matplotlib==3.10.7 robosuite==1.4.1 mujoco==3.3.7 bddl easydict gym==0.26.2 'imageio[ffmpeg]' tyro \
             transformers==4.49.0 pytest pyarrow==18.1.0 -e . -e "$lib" -e "$stage/src/openpi/packages/openpi-client"
         wait "$openpi_setup"
+        if [[ "${RSI_CPU_TORCH:-0}" == 1 ]]; then
+            # This JAX checkpoint uses CPU PyTorch only for imports.
+            "$uv" pip install --no-deps --index-url https://download.pytorch.org/whl/cpu \
+                --python "$stage/openpi-env/bin/python" 'torch==2.7.1+cpu' 'torchvision==0.22.1+cpu'
+            "$uv" pip uninstall --python "$stage/openpi-env/bin/python" triton nvidia-cusparselt-cu12
+            "$uv" cache clean torch torchvision triton nvidia-cusparselt-cu12
+        fi
         ;;
     assets)
         export VOLO_CHECKPOINT_ROOT="$stage/checkpoints"
-        "$uv" run --no-project --with google-crc32c python "$root/scripts/mem_checkpoint.py"
+        "$stage/openpi-env/bin/python" -c 'import google_crc32c' ||
+            "$uv" pip install --python "$stage/openpi-env/bin/python" google-crc32c
+        "$stage/openpi-env/bin/python" "$root/scripts/mem_checkpoint.py"
         mkdir -p "$stage/cache/openpi/big_vision"
         curl -fLsS --retry 3 https://storage.googleapis.com/big_vision/paligemma_tokenizer.model \
             -o "$stage/cache/openpi/big_vision/paligemma_tokenizer.model"

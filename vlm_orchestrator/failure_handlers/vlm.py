@@ -339,6 +339,7 @@ class VLMFailureHandler(FailureHandler):
         extra_labels: list[str] | None = None,
         use_front_camera: bool = False,
         stack_mode_enabled: bool = False,
+        prompt_hook: Callable | None = None,
     ):
         self._vlm_call = vlm_call_fn
         self._build_check_message = image_builder_fn
@@ -347,6 +348,7 @@ class VLMFailureHandler(FailureHandler):
         self._check_interval = check_interval
         self._primary_label = primary_label
         self._extra_labels = extra_labels
+        self._prompt_hook = prompt_hook
 
         if recovery_mode not in _ACTION_SETS:
             raise ValueError(
@@ -442,8 +444,11 @@ class VLMFailureHandler(FailureHandler):
 
         # VLM call
         t0 = time.time()
+        system_prompt = self._system_prompt
+        if self._prompt_hook is not None:
+            system_prompt = self._prompt_hook("monitor_prompt", system_prompt, state)
         try:
-            raw = self._vlm_call(self._system_prompt, user_content)
+            raw = self._vlm_call(system_prompt, user_content)
             elapsed = time.time() - t0
         except Exception as e:
             logger.warning(f"  VLM detection call failed: {e}; continuing")

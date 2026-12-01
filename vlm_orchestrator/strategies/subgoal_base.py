@@ -559,6 +559,7 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
 
         self._failure_handler = VLMFailureHandler(
             vlm_call_fn=self._vlm_call,
+            prompt_hook=self._rsi_prompt,
             image_builder_fn=self._build_check_message,
             get_vlm_image_fn=self.ctx.get_vlm_image,
             get_extra_images_fn=self.ctx.get_vlm_extra_images,
@@ -571,6 +572,7 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
             ),
             stack_mode_enabled=self._stack_mode_enabled,
         )
+
         logger.info(
             f"VLM failure handler created: "
             f"check_interval={self.config.check_interval}, "
@@ -578,6 +580,10 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
             f"use_front_camera="
             f"{bool(getattr(self.ctx, 'front_image_key', None))}"
         )
+
+    def _rsi_prompt(self, stage: str, prompt: str, state: SessionState) -> str:
+        policy = getattr(self, "rsi_policy", None)
+        return prompt if policy is None else policy.apply_prompt(stage, prompt, state)
 
     # ------------------------------------------------------------------
     # VLM client
@@ -597,6 +603,8 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
             import os
 
             kwargs: dict = {}
+            if getattr(self, "rsi_policy", None) is not None:
+                kwargs.update(max_retries=0, timeout=90)
             if self.config.vlm_base_url:
                 kwargs["base_url"] = self.config.vlm_base_url
             # Resolve API key: explicit config > VLM_API_KEY > OPENAI_API_KEY
@@ -622,19 +630,29 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
         from vlm_orchestrator.vlm import chat_create
         if getattr(self, "_call_state", None) is not None:
             self._call_state.log({"type": "cloud_request", "model": self.config.vlm_model})
-        response = chat_create(
-            self.client,
-            model=self.config.vlm_model,
-            temperature=self.config.vlm_temperature,
-            max_tokens=max_tokens or self.config.vlm_max_tokens,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
-        )
+        try:
+            response = chat_create(
+                self.client,
+                model=self.config.vlm_model,
+                temperature=self.config.vlm_temperature,
+                max_tokens=max_tokens or self.config.vlm_max_tokens,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_content},
+                ],
+            )
+        except Exception as error:
+            call_state = getattr(self, "_call_state", None)
+            if call_state is not None and getattr(self, "rsi_policy", None) is not None:
+                call_state.log({"type": "cloud_error", "error_type": type(error).__name__,
+                                "http_status": getattr(error, "status_code", None)})
+            raise
         if getattr(self, "_call_state", None) is not None:
             usage = getattr(response, "usage", None)
             self._call_state.log({"type": "cloud_response", "model": self.config.vlm_model,
+                                  "served_model": getattr(response, "model", None),
+                                  "input_tokens": getattr(usage, "prompt_tokens", None),
+                                  "output_tokens": getattr(usage, "completion_tokens", None),
                                   "tokens": getattr(usage, "total_tokens", None)})
         choice = response.choices[0]
         if choice.finish_reason == "length":
@@ -1219,7 +1237,7 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
                     logger.warning(
                         "  ↻ Replan failed — no image available"
                     )
-                elif self._recycle(obs, state, image):
+                elif self._recycle(obs, state, image, **self._rsi_replan_context(result)):
                     logger.info(
                         f"  ↻ Replanned → {len(state.subgoals)} "
                         f"subgoal(s), starting with "
@@ -3414,12 +3432,20 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
     # Recycling
     # ------------------------------------------------------------------
 
+    def _rsi_replan_context(self, result: HandlerResult) -> dict[str, str]:
+        policy = getattr(self, "rsi_policy", None)
+        if policy is not None and policy.target == "monitor_reason" and result.reason:
+            return {"monitor_reason": result.reason}
+        return {}
+
     def _recycle(
         self,
         obs: dict,
         state: SessionState,
         current_image: np.ndarray,
         regression_context: str | None = None,
+        *,
+        monitor_reason: str | None = None,
     ) -> bool:
         """Send before/after to VLM, delegate result to subclass.
 
@@ -3461,6 +3487,13 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
                 f"(objects may look close together but are not actually "
                 f"in the correct position). "
             )
+        if monitor_reason:
+            self.rsi_policy.log_trigger(state, "monitor_reason")
+            text += (
+                "\nVisual monitor's provisional judgment. Verify it against "
+                "the current observations before relying on it:\n"
+                f"{monitor_reason}\n"
+            )
         text += (
             "\nList ALL remaining subgoals to complete the task "
             "from the current state."
@@ -3486,6 +3519,7 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
                 getattr(self.ctx, "front_image_key", None)
             ),
         )
+        recycle_prompt = self._rsi_prompt("replan_prompt", recycle_prompt, state)
         t0 = time.time()
         try:
             raw = self._vlm_call(
@@ -3502,6 +3536,8 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
             return False
 
         print(f"[RECYCLE] VLM responded in {elapsed:.1f}s: {raw[:200]}")
+        if getattr(self, "rsi_policy", None) is not None:
+            state.log({"type": "rsi_replan_output", "vlm_raw": raw})
 
         try:
             data = parse_json(raw)

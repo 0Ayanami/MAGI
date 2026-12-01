@@ -17,6 +17,7 @@ import google_crc32c
 ROOT = Path(os.environ.get("VOLO_CHECKPOINT_ROOT", Path(__file__).resolve().parents[1] / "data/mem/checkpoints"))
 PREFIX = "checkpoints/pi05_libero/"
 BUCKET = "https://storage.googleapis.com"
+WORKERS = int(os.environ.get("VOLO_CHECKPOINT_WORKERS", "8"))
 
 
 def fetch_range(job):
@@ -45,9 +46,9 @@ def download(item):
         else:
             block = 16 << 20
             with tempfile.TemporaryDirectory(dir=target.parent) as scratch:
-                jobs = ((url + f"&offset={start}", start, min(start+block, size)-1, Path(scratch)/str(start))
+                jobs = ((range_url(item, start), start, min(start+block, size)-1, Path(scratch)/str(start))
                         for start in range(offset, size, block))
-                with ThreadPoolExecutor(max_workers=8) as pool, partial.open("ab") as dest:
+                with ThreadPoolExecutor(max_workers=WORKERS) as pool, partial.open("ab") as dest:
                     for chunk in pool.map(fetch_range, jobs):
                         with chunk.open("rb") as src:
                             shutil.copyfileobj(src, dest)
@@ -62,6 +63,18 @@ def download(item):
         raise ValueError(f"Checkpoint integrity failure: {source}")
     if source == partial:
         partial.replace(target)
+    print(f"Verified {key} ({size} bytes)", flush=True)
+
+
+def range_url(item, offset):
+    if WORKERS <= 8:
+        endpoint = f"{BUCKET}/openpi-assets/{quote(item['name'])}"
+        return f"{endpoint}?generation={item['generation']}&offset={offset}"
+    endpoints = (
+        f"https://openpi-assets.storage.googleapis.com/{quote(item['name'])}?generation={item['generation']}",
+        item["mediaLink"],
+    )
+    return endpoints[(offset >> 24) % len(endpoints)] + f"&offset={offset}"
 
 
 if __name__ == "__main__":

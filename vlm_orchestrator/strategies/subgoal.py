@@ -19,6 +19,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .base import OrchestrationStrategy, SessionState, StrategyContext
+from .rsi import RSIPolicy
 from .subgoal_base import (
     CHECK_DONE_SHARED_PROMPT,
     CHECK_DONE_SHARED_PROMPT_VLABENCH,
@@ -129,6 +130,7 @@ class SubgoalConfig:
     vlm_max_tokens: int = 512
     vlm_base_url: str | None = None
     vlm_api_key: str | None = None
+    rsi_policy: RSIPolicy | None = None
 
 
 # ======================================================================
@@ -180,6 +182,7 @@ class SubgoalStrategy(SubgoalBaseStrategy):
             stack_mode_enabled=stack_mode_enabled,
         )
         self.config = config
+        self.rsi_policy = config.rsi_policy
 
     # ------------------------------------------------------------------
     # Hooks: check-mode helpers
@@ -216,6 +219,7 @@ class SubgoalStrategy(SubgoalBaseStrategy):
                 getattr(self.ctx, "front_image_key", None)
             ),
         )
+        decompose_prompt = self._rsi_prompt("plan_prompt", decompose_prompt, state)
         t0 = time.time()
         try:
             raw = self._vlm_call(decompose_prompt, user_content)
@@ -261,6 +265,8 @@ class SubgoalStrategy(SubgoalBaseStrategy):
             "ordered": ordered,
             "vlm_latency_s": round(elapsed, 2),
         }
+        if self.rsi_policy is not None:
+            log_entry["vlm_raw"] = raw
         if parse_error is not None:
             log_entry["fallback"] = "parse_failed"
             log_entry["error"] = parse_error

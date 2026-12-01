@@ -1,0 +1,45 @@
+"""Run a frozen RSI phase on the configured SSH host with credential on stdin."""
+
+import argparse
+from pathlib import Path
+import re
+import shlex
+import subprocess
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("phase", choices=("red", "cross"))
+    parser.add_argument("batch")
+    parser.add_argument("--host", required=True)
+    parser.add_argument("--project", required=True)
+    parser.add_argument("--gpu", type=int, required=True)
+    parser.add_argument("--runtime", default="data/rsi/runtime")
+    parser.add_argument("--checkpoint")
+    parser.add_argument("--model", default="qwen3.5-plus-2026-04-20")
+    parser.add_argument("--base-url", default="https://dashscope.aliyuncs.com/compatible-mode/v1")
+    parser.add_argument("--retry", help="Explicit reason to retry any interrupted trials")
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parents[1]
+    env = (root / ".env").read_text(encoding="utf-8-sig")
+    match = re.search(r"(?m)^\s*(?:export\s+)?DASHSCOPE_API_KEY\s*=\s*(.+)$", env)
+    key = match[1].strip().strip("\"'") if match else ""
+    if not key or any(char.isspace() for char in key):
+        parser.error("Missing or invalid DASHSCOPE_API_KEY in workspace .env")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", args.batch) or args.gpu < 0:
+        parser.error("Use a valid batch name and a nonnegative GPU index")
+    options = ["python3", "-B", "scripts/rsi_run.py", args.phase, args.batch,
+               "--gpu", str(args.gpu), "--runtime", args.runtime, "--model", args.model,
+               "--base-url", args.base_url]
+    if args.checkpoint:
+        options += ["--checkpoint", args.checkpoint]
+    if args.retry:
+        options += ["--retry", args.retry]
+    command = f"cd {shlex.quote(args.project)} && exec {shlex.join(options)}"
+    subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                    "-o", "ServerAliveInterval=30", args.host, command],
+                   input=(key + "\n").encode(), check=True)
+
+
+if __name__ == "__main__":
+    main()

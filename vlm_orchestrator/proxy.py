@@ -795,6 +795,8 @@ class OrchestratorProxy:
                             f"{type(vla_err).__name__}: {vla_err}"
                         )
                         raise
+                    if getattr(self.config.strategy, "rsi_policy", None) is not None:
+                        state.log({"type": "skill_dispatch", "instruction": vla_prompt})
 
                     # DreamZero/roboarena VLA backends return a bare
                     # ndarray (N, 8) instead of openpi's

@@ -43,10 +43,12 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import hashlib
 import json
 import logging
 import math
 import pathlib
+import random
 import time
 
 import imageio
@@ -113,6 +115,8 @@ class Args:
     task_suite_name: str = "libero_10"
     num_steps_wait: int = 10
     num_trials_per_task: int = 50
+    initial_state_index: int | None = None
+    """Use this exact zero-based LIBERO initial state for every trial."""
 
     # ── Grasp tool support ──
     enable_depth: bool = False
@@ -141,6 +145,8 @@ class Args:
     seed: int = 7
     score_placements: bool = False
     """Record BDDL predicates locally before executing actions for offline scoring."""
+    rsi_audit: bool = False
+    """Add scorer-only grasp and placement details to the rollout metadata."""
     camera_calibration: bool = False
     """Send fixed camera calibration to the proxy for projecting proprioception."""
 
@@ -447,12 +453,42 @@ def get_max_steps(task_suite_name: str) -> int:
     return 400
 
 
+def summarize_independent_physics(goals: list, steps: list[dict]) -> dict:
+    """Summarize contact and predicate observations taken after each action."""
+    intervals: list[dict] = []
+    active: dict[str, dict] = {}
+    for row in steps:
+        held = row["grasped_objects_after"]
+        active = {name: interval for name, interval in active.items() if name in held}
+        for name in held:
+            if name not in active:
+                active[name] = {"object": name, "first_step": row["step"]}
+                intervals.append(active[name])
+            active[name]["last_step"] = row["step"]
+
+    goal_summary = []
+    for i, goal in enumerate(goals):
+        goal_summary.append({
+            "predicate": goal[0],
+            "target_object": goal[1] if len(goal) > 1 else None,
+            "target_destination": goal[2] if len(goal) > 2 else None,
+            "first_satisfied_step": next((row["step"] for row in steps if row["after"][i]), None),
+            "final_satisfied": steps[-1]["after"][i] if steps else None,
+        })
+    return {"held_intervals": intervals, "goals": goal_summary}
+
+
 # ──────────────────────────────────────────────────────────────────
 # Main evaluation loop
 # ──────────────────────────────────────────────────────────────────
 
 def eval_libero(args: Args) -> None:
     """Run LIBERO evaluation through the VLM-orchestrator proxy."""
+    if args.rsi_audit and (not args.score_placements or args.enable_gt_state):
+        raise ValueError("RSI audit requires --score-placements and local-only ground truth")
+    if args.rsi_audit:
+        build_wire_obs._gt_seg_provider = None
+        random.seed(args.seed)
     from libero.libero import benchmark as libero_benchmark
     from openpi_client import websocket_client_policy
 
@@ -572,7 +608,6 @@ def eval_libero(args: Args) -> None:
             logger.warning(f"LIBERO-plus filter failed ({e}) — ignoring")
 
     if args.max_tasks > 0 and len(task_ids) > args.max_tasks:
-        import random
         random.seed(args.seed)
         task_ids = sorted(random.sample(task_ids, args.max_tasks))
         logger.info(f"Sampled {args.max_tasks} tasks")
@@ -585,6 +620,8 @@ def eval_libero(args: Args) -> None:
     for task_id in task_ids:
         task = task_suite.get_task(task_id)
         initial_states = task_suite.get_task_init_states(task_id)
+        if args.initial_state_index is not None and not 0 <= args.initial_state_index < len(initial_states):
+            raise ValueError(f"Initial state {args.initial_state_index} is out of range for task {task_id}")
 
         # Per-task step budget: prefer the suite's per-task value
         # (RoboCerebra computes this from the task's segment count),
@@ -661,8 +698,15 @@ def eval_libero(args: Args) -> None:
             # fewer initial states than num_trials_per_task (e.g.
             # RoboCerebra ships 1 deterministic init per case) re-use
             # the available state(s) rather than IndexError'ing.
-            init_idx = episode_idx % max(len(initial_states), 1)
-            obs = env.set_init_state(initial_states[init_idx])
+            init_idx = args.initial_state_index
+            if init_idx is None:
+                init_idx = episode_idx % max(len(initial_states), 1)
+            init_state = initial_states[init_idx]
+            obs = env.set_init_state(init_state)
+
+            if args.score_placements:
+                raw_env = getattr(env, "env", env)
+                goals = raw_env.parsed_problem["goal_state"]
 
             action_plan: collections.deque = collections.deque()
             replay_images: list[np.ndarray] = []
@@ -686,6 +730,20 @@ def eval_libero(args: Args) -> None:
                 "orchestrator_failures": [],
                 "episode_log_dir": None,
             }
+            fallback_episode_dir = (
+                video_out_fallback / f"{task_description.replace(' ', '_')[:80]}_ep{episode_idx}"
+                if video_out_fallback is not None else None
+            )
+            infrastructure_error = None
+            action_steps = 0
+            if args.rsi_audit:
+                episode_metadata.update({
+                    "initial_state_index": init_idx,
+                    "initial_state_sha256": hashlib.sha256(np.ascontiguousarray(init_state)).hexdigest(),
+                    "seed": args.seed,
+                    "max_action_steps": max_steps,
+                    "settling_steps": args.num_steps_wait,
+                })
 
             t = 0
             done = False
@@ -712,7 +770,7 @@ def eval_libero(args: Args) -> None:
                     # boundaries even when the prompt is unchanged
                     # (same task, different trial).
                     wire_obs["__episode_id"] = (
-                        f"{task_id}_{episode_idx}"
+                        str(total_episodes) if args.rsi_audit else f"{task_id}_{episode_idx}"
                     )
                     # Sim step counter — lets the orchestrator gate VLM
                     # cadence in step units rather than chunk units.
@@ -775,12 +833,8 @@ def eval_libero(args: Args) -> None:
                                 ep_dir = pathlib.Path(
                                     episode_metadata["episode_log_dir"]
                                 )
-                            elif video_out_fallback:
-                                task_slug = task_description.replace(" ", "_")[:80]
-                                ep_dir = (
-                                    video_out_fallback
-                                    / f"{task_slug}_ep{episode_idx}"
-                                )
+                            else:
+                                ep_dir = fallback_episode_dir
                             if ep_dir is not None:
                                 ep_dir.mkdir(parents=True, exist_ok=True)
                                 episode_metadata["episode_log_dir"] = str(ep_dir)
@@ -851,8 +905,6 @@ def eval_libero(args: Args) -> None:
                     # Pop next action and execute in environment.
                     action = action_plan.popleft()
                     if args.score_placements:
-                        raw_env = getattr(env, "env", env)
-                        goals = raw_env.parsed_problem["goal_state"]
                         score_row = {
                             "step": t, "instruction": last_response.get("orchestrator_instruction"),
                             "goals": goals, "satisfied": [bool(raw_env._eval_predicate(p)) for p in goals],
@@ -864,8 +916,18 @@ def eval_libero(args: Args) -> None:
                                           ).tolist() for p in goals],
                         }
                     obs, reward, done, info = env.step(action.tolist())
+                    action_steps += 1
                     if args.score_placements:
                         score_row["after"] = [bool(raw_env._eval_predicate(p)) for p in goals]
+                        if args.rsi_audit:
+                            gripper = raw_env.robots[0].gripper
+                            score_row["grasped_objects_after"] = [
+                                name for name, obj in raw_env.objects_dict.items()
+                                if raw_env._check_grasp(gripper, obj.contact_geoms)
+                            ]
+                            score_row["held_after"] = [
+                                p[1] in score_row["grasped_objects_after"] for p in goals
+                            ]
                         episode_metadata.setdefault("executed_steps", []).append(score_row)
 
                     # LIBERO-Mem: advance subgoal counters each step.
@@ -892,6 +954,7 @@ def eval_libero(args: Args) -> None:
 
                 except Exception as e:
                     logger.error(f"Exception during episode: {e}")
+                    infrastructure_error = f"{type(e).__name__}: {e}"
                     break
 
             # ── Episode finished ──
@@ -916,6 +979,9 @@ def eval_libero(args: Args) -> None:
             else:
                 episode_success = bool(done)
 
+            if args.rsi_audit and infrastructure_error:
+                episode_success = None
+
             if episode_success:
                 task_successes += 1
                 total_successes += 1
@@ -926,6 +992,14 @@ def eval_libero(args: Args) -> None:
             episode_metadata["duration_s"] = (
                 episode_metadata["end_time"] - episode_metadata["start_time"]
             )
+            if args.rsi_audit:
+                episode_metadata["action_steps"] = action_steps
+                episode_metadata["infrastructure_error"] = infrastructure_error
+                episode_metadata["independent_physics"] = summarize_independent_physics(
+                    goals, episode_metadata.get("executed_steps", []),
+                )
+                if episode_metadata["episode_log_dir"] is None and fallback_episode_dir is not None:
+                    episode_metadata["episode_log_dir"] = str(fallback_episode_dir)
 
             # LIBERO-Mem: record subgoal completion rate
             if is_mem_suite:
@@ -973,7 +1047,17 @@ def eval_libero(args: Args) -> None:
             # Close video writers (no-op if never initialised).
             if raw_writer is not None:
                 try:
-                    raw_writer.close()
+                    try:
+                        if args.rsi_audit and action_steps and infrastructure_error is None:
+                            final_wire = build_wire_obs(obs, task_description, args.resize_size)
+                            raw_writer.add_frame(final_wire["observation/image"])
+                            annotated_writer.add_frame(
+                                final_wire["observation/image_raw"],
+                                step=args.num_steps_wait + action_steps,
+                                response=last_response,
+                            )
+                    finally:
+                        raw_writer.close()
                 except Exception as e:
                     logger.debug(f"  Raw video close failed: {e}")
             if annotated_writer is not None:

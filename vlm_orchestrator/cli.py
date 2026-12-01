@@ -557,6 +557,7 @@ def main():
         default=None,
         help="Directory to log rewrites as JSONL (default: no logging)",
     )
+    parser.add_argument("--rsi-policy", help="Frozen RSI policy JSON for the LIBERO subgoal experiment")
     parser.add_argument(
         "--robolab-output-dir",
         default=os.path.expanduser("~/robolab/output"),
@@ -1077,6 +1078,7 @@ def _build_strategy(args):
             SubgoalConfig,
             SubgoalStrategy,
         )
+        from vlm_orchestrator.strategies.rsi import RSIPolicy
 
         subgoal_config = SubgoalConfig(
             check_mode=args.subgoal_check_mode,
@@ -1086,6 +1088,7 @@ def _build_strategy(args):
             vlm_temperature=args.vlm_temperature,
             vlm_base_url=args.vlm_base_url,
             vlm_api_key=args.vlm_api_key,
+            rsi_policy=RSIPolicy.load(args.rsi_policy) if getattr(args, "rsi_policy", None) else None,
         )
 
         initial_strategy = _build_initial_strategy(args, ctx)
