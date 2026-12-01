@@ -39,7 +39,7 @@ SCHEDULE = (
 PAIRED_KEYS = ("phase", "task_id", "initial_state_index")
 METRICS = (
     "action_steps", "cloud_calls", "input_tokens", "output_tokens",
-    "total_tokens", "episode_wall_s", "attempt_wall_s",
+    "total_tokens", "episode_wall_s", "eval_wall_s", "attempt_wall_s",
 )
 DERIVED_FILES = {
     "episodes.csv", "attempts.csv", "pairwise.csv", "paired_summary.csv", "costs.csv",
@@ -361,13 +361,15 @@ def audit_attempt(batch: Path, trial: dict, attempt: Path) -> tuple[dict, list[d
         step = trigger.get("sim_step")
         if step is None:
             continue
-        following = next((row for row in execution if row["last_step"] >= step), None)
-        if following:
-            actual_after_trigger.append({
-                "trigger_step": step,
-                "execution_step": max(step, following["step"]),
-                "instruction": following["instruction"],
-            })
+        before = next((row for row in reversed(execution) if row["step"] < step), None)
+        after = next((row for row in execution if row["last_step"] >= step), None)
+        actual_after_trigger.append({
+            "trigger_step": step,
+            "previous_instruction": before["instruction"] if before else None,
+            "execution_step": max(step, after["step"]) if after else None,
+            "instruction": after["instruction"] if after else None,
+            "instruction_changed": before["instruction"] != after["instruction"] if before and after else None,
+        })
     result = {
         **trial,
         "attempt": attempt_id,
@@ -378,6 +380,7 @@ def audit_attempt(batch: Path, trial: dict, attempt: Path) -> tuple[dict, list[d
         "initial_state_sha256": metadata.get("initial_state_sha256"),
         "action_steps": metadata.get("action_steps"),
         "episode_wall_s": metadata.get("duration_s"),
+        "eval_wall_s": record.get("episode_wall_s"),
         "attempt_wall_s": record.get("wall_s"),
         "cloud_calls": len(cloud_requests) if rewrite_paths else None,
         "cloud_responses": len(cloud_responses) if rewrite_paths else None,

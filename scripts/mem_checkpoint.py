@@ -18,10 +18,17 @@ ROOT = Path(os.environ.get("VOLO_CHECKPOINT_ROOT", Path(__file__).resolve().pare
 PREFIX = "checkpoints/pi05_libero/"
 BUCKET = "https://storage.googleapis.com"
 WORKERS = int(os.environ.get("VOLO_CHECKPOINT_WORKERS", "8"))
+MIN_FREE_BYTES = int(os.environ.get("VOLO_CHECKPOINT_MIN_FREE_BYTES", "0"))
+
+
+def check_space(required=0):
+    if MIN_FREE_BYTES and shutil.disk_usage(ROOT).free < MIN_FREE_BYTES + required:
+        raise RuntimeError(f"Checkpoint download paused to reserve {MIN_FREE_BYTES} filesystem bytes")
 
 
 def fetch_range(job):
     url, offset, end, chunk = job
+    check_space((end - offset + 1) * WORKERS)
     headers = subprocess.check_output(["curl", "-fsSL", "--retry", "3", "--connect-timeout", "20",
                                        "--max-time", "240", "--range", f"{offset}-{end}",
                                        "-D", "-", "-o", str(chunk), url]).decode()
@@ -82,6 +89,13 @@ if __name__ == "__main__":
     listing = json.loads(subprocess.check_output(["curl", "-fsSL", "--retry", "3", url]))
     if listing.get("nextPageToken"):
         raise RuntimeError("Incomplete checkpoint listing")
+    ROOT.mkdir(parents=True, exist_ok=True)
+    remaining = 0
+    for item in listing["items"]:
+        target = ROOT / item["name"].removeprefix("checkpoints/")
+        existing = target if target.exists() else target.with_name(target.name + ".part")
+        remaining += int(item["size"]) - (existing.stat().st_size if existing.exists() else 0)
+    check_space(remaining + (32 << 20))
     for item in listing["items"]:
         download(item)
     (ROOT / "manifest.json").write_text(json.dumps(listing["items"], indent=2))
