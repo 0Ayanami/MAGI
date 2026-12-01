@@ -145,10 +145,6 @@ class SessionState:
     # falls back to slugifying ``original_instruction``. ---
     task_slug: str | None = None
 
-    semantic_summary: object | None = field(default=None, repr=False)
-    placement_window: object | None = field(default=None, repr=False)
-    last_memory_dispatch: tuple | None = None
-
     def log(self, entry: dict) -> None:
         """Append a structured log entry (written to JSONL by the proxy)."""
         entry.setdefault("timestamp", time.time())

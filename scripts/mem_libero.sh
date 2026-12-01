@@ -3,10 +3,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$(pwd -P)
 stage="$root/data/mem"
-export PYTHONPATH="$stage/src/LIBERO-f78abd68ee283de9f9be3c8f7e2a9ad60246e95c:$root${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$stage/src/LIBERO-f78abd68ee283de9f9be3c8f7e2a9ad60246e95c:$root:$stage/src/openpi/src:$stage/src/openpi/packages/openpi-client/src${PYTHONPATH:+:$PYTHONPATH}"
 export LIBERO_CONFIG_PATH="$stage/config" TMPDIR="$stage/tmp" XDG_CACHE_HOME="$stage/cache"
 export HF_HOME="$stage/cache/hf" OPENPI_DATA_HOME="$stage/cache/openpi" HF_HUB_OFFLINE=1
-export MUJOCO_GL=egl PYTHONDONTWRITEBYTECODE=1 VOLO_GDINO_MODEL="$stage/gdino"
+export MUJOCO_GL=egl PYTHONDONTWRITEBYTECODE=1
 export MPLCONFIGDIR="$stage/cache/matplotlib" NUMBA_CACHE_DIR="$stage/cache/numba"
 export CUDA_CACHE_PATH="$stage/cache/cuda" TRITON_CACHE_DIR="$stage/cache/triton"
 export VLM_MODEL=qwen3.5-plus-2026-04-20
@@ -14,51 +14,44 @@ export VOLO_QWEN_NONTHINKING=1
 export VLM_BASE_URL="${DASHSCOPE_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}"
 py="$stage/libero-env/bin/python"
 run=${1:?choose preflight, policy, proxy, probe or eval}
-arm=${2:-baseline}
-case "$arm" in
-    baseline) semantic=off; visual=off; input=history ;;
-    semantic) semantic=episode; visual=off; input=history ;;
-    visual) semantic=off; visual=enforce; input=history ;;
-    dual) semantic=episode; visual=enforce; input=history ;;
-    current) semantic=off; visual=enforce; input=current ;;
-    *) exit 2 ;;
-esac
+if [[ "${2:-baseline}" != baseline ]]; then
+    echo "Only the original baseline is configured" >&2
+    exit 2
+fi
 case "$run" in
     preflight)
+        if [[ ! -x "$py" || ! -x "$stage/openpi-env/bin/python" ]]; then
+            echo 'LIBERO or OpenPI environment is missing. See docs/instructions/mem-libero.md for setup.' >&2
+            exit 1
+        fi
         "$py" scripts/mem_preflight.py
         "$stage/openpi-env/bin/python" -c 'from openpi.policies import policy_config; from openpi.training.config import get_config; print(get_config("pi05_libero").name)'
         ;;
     policy)
         exec "$stage/openpi-env/bin/python" "$stage/src/openpi/scripts/serve_policy.py" --port 18002 policy:checkpoint --policy.config=pi05_libero --policy.dir="$stage/checkpoints/pi05_libero"
         ;;
-    recorded)
-        exec "$py" scripts/mem_recorded_vision.py --mode "${3:-shadow}"
-        ;;
-    proxy|probe|replay)
+    proxy|probe)
         IFS= read -r VLM_API_KEY
         export VLM_API_KEY
         if [[ "$run" == probe ]]; then
             exec "$root/.venv/bin/python" scripts/mem_probe.py
         fi
-        if [[ "$run" == replay ]]; then
-            exec "$py" scripts/mem_recorded_replan.py
-        fi
         batch=${3:?supply a fresh batch ID}
         [[ "$batch" =~ ^[[:alnum:]_-]+$ ]]
-        out="$root/results/mem/$batch/$arm"
+        out="$root/results/mem/$batch/baseline"
         mkdir -p "$(dirname "$out")"
         mkdir "$out"
         git rev-parse HEAD > "$out/commit"
-        printf '%s\n' "$VLM_MODEL" "$VLM_BASE_URL" "$semantic" "$visual" "$input" > "$out/config.txt"
+        printf '%s\n' "$VLM_MODEL" "$VLM_BASE_URL" > "$out/config.txt"
         exec "$stage/libero-env/bin/vlm-orchestrator" --env libero --mode subgoal --failure-monitor vlm \
-            --recovery-mode replan --semantic-memory "$semantic" --visual-memory "$visual" --visual-input "$input" \
+            --recovery-mode replan \
             --check-interval 40 --subgoal-timeout 9999 --vlm-model "$VLM_MODEL" --vlm-base-url "$VLM_BASE_URL" \
             --vla-port 18002 --host 127.0.0.1 --port 18001 --log-dir "$out"
         ;;
     eval)
         batch=${3:?supply proxy batch ID}
         [[ "$batch" =~ ^[[:alnum:]_-]+$ ]]
-        out="$root/results/mem/$batch/$arm"
+        out="$root/results/mem/$batch/baseline"
         test -f "$out/config.txt"
         start=$SECONDS
         for suite in libero_90 libero_10; do

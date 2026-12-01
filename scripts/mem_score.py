@@ -4,16 +4,25 @@ import argparse
 import json
 import math
 from pathlib import Path
-
-from vlm_orchestrator.strategies.episode_memory import placement
+import re
 
 
 def relation_index(instruction, goals):
-    relation = placement(instruction or "")
-    if not relation:
+    text = (instruction or "").lower().replace("-", " ")
+    match = re.search(
+        r"\b((?:yellow and white|white) (?:mug|cup))\b.*?"
+        r"\bon(?:to| top of)? (?:the |a )?(?:(left|right|same|original) )?plate\b", text,
+    )
+    if not match or not re.search(r"\b(?:put|place|set)\b", text):
         return None
-    obj = {"white mug": "porcelain_mug_1", "yellow and white mug": "white_yellow_mug_1"}.get(relation[0])
-    support = {"left": "plate_1", "right": "plate_2"}.get(relation[1])
+    if len(re.findall(r"\b(?:mug|cup|bowl|bottle|plate)\b", text)) != 2:
+        return None
+    if re.search(r"\b(?:and|then|before|after|while)\b", text[match.end():]):
+        return None
+    if re.search(r"\b(?:[2-9]|\d{2,}|two|three|four|five|six|seven|eight|nine|ten)\s+times\b", text):
+        return None
+    obj = ("white_yellow_mug_1" if match[1].startswith("yellow") else "porcelain_mug_1")
+    support = {"left": "plate_1", "right": "plate_2"}.get(match[2])
     return next((i for i, (_, o, plate) in enumerate(goals)
                  if o == obj and (support is None or support == plate)), None)
 

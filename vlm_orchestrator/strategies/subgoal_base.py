@@ -12,7 +12,6 @@ decomposition format, check logic, and any per-frame processing.
 from __future__ import annotations
 
 import logging
-import re
 import time
 from typing import TYPE_CHECKING
 
@@ -40,7 +39,6 @@ from vlm_orchestrator.failure_handlers.gt_detector import (
 from vlm_orchestrator.vlm import encode_image_b64, parse_json
 
 from .base import OrchestrationStrategy, SessionState, StrategyContext
-from .episode_memory import EpisodeSummary, PlacementWindow, placement
 
 if TYPE_CHECKING:
     from vlm_orchestrator.failure_handlers.base import FailureHandler
@@ -795,11 +793,6 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
     def _on_new_episode(
         self, obs: dict, state: SessionState, prompt: str,
     ) -> tuple[dict, SessionState]:
-        state.semantic_summary = (EpisodeSummary(prompt)
-                                  if getattr(self.config, "semantic_memory", "off") == "episode" else None)
-        state.placement_window = (PlacementWindow(self.config.visual_input == "current")
-                                  if getattr(self.config, "visual_memory", "off") != "off" else None)
-        state.last_memory_dispatch = None
         state.original_instruction = prompt
         state.subgoals = []
         state.current_subgoal_idx = 0
@@ -1031,14 +1024,6 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
         # Replaces both GT detection and the old VLM subgoal check.
         # ==============================================================
         if self._failure_handler is not None:
-            window = state.placement_window
-            skill = state.rewritten_instruction or ""
-            if window and placement(skill):
-                handled = self._placement_step(obs, state, skill)
-                if handled:
-                    return self.ctx.set_prompt(obs, state.rewritten_instruction), state
-            elif window:
-                window.reset()
             handler_result = self._failure_handler.step(obs, state)
             if handler_result is not None:
                 obs, state = self._execute_handler_result(
@@ -1158,81 +1143,11 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
     # Handler result execution
     # ------------------------------------------------------------------
 
-    def _placement_step(self, obs, state, skill):
-        import os
-        from vlm_orchestrator.perception.gdino import GroundingDINODetector
-
-        window = state.placement_window
-        step = state.episode_step
-        window.capture(obs, self.ctx.get_vlm_image(obs), step, skill)
-        timeout = step - state.step_at_subgoal_start >= self._get_timeout(state)
-        due = self._failure_handler.due(step)
-        enforce = self.config.visual_memory == "enforce"
-        requested = due or timeout
-        cooling_down = window.last_check is not None and step - window.last_check < self.config.check_interval
-        scheduled = requested and not cooling_down
-        candidates = window.candidates(allow_carrying=scheduled)
-        early_release = (candidates.release_step is not None
-                         and state.current_subgoal_idx < len(state.subgoals) - 1)
-        if not scheduled and not early_release:
-            return enforce and requested
-        if scheduled:
-            window.last_check = step
-        window.frames.clear()
-        reason, detect_s = candidates.reason, 0.0
-        verdict = "unknown"
-        if candidates.observations:
-            started = time.perf_counter()
-            try:
-                if not hasattr(self, "_placement_detector"):
-                    model = os.environ.get("VOLO_GDINO_MODEL", "IDEA-Research/grounding-dino-tiny")
-                    self._placement_detector = GroundingDINODetector(model)
-                goal = (state.original_instruction or "").lower()
-                returning = (re.search(r"\b(?:pick up|lift) (?:the |a )?(?:bowl|bottle)\b", goal)
-                             and re.search(r"\b(?:put|place) it (?:back|down|on)\b", goal))
-                initial_image = state.initial_image if returning else None
-                verdict, detect_s = window.measure(candidates, self._placement_detector, initial_image)
-                reason = verdict if verdict != "unknown" else window.evidence_reason
-            except (ImportError, OSError, RuntimeError, ValueError, TypeError) as exc:
-                detect_s = time.perf_counter() - started
-                window.frames.clear()
-                if candidates.release_step is not None:
-                    window.last_release = candidates.release_step
-                    window.release_retry_anchor = None
-                reason = "detector_error"
-                state.log({"type": "placement_unavailable", "error": type(exc).__name__})
-        refs = [f.step for f in window.frames]
-        state.log({"type": "placement_check", "skill": skill, "step": step,
-                   "verdict": verdict, "frames": refs, "timeout": timeout,
-                   "candidate_frames": len(candidates.observations), "detection_s": detect_s,
-                   "evidence_reason": reason, "scheduled": scheduled})
-        if not enforce:
-            return False
-        if verdict == "unknown":
-            if not scheduled:
-                return timeout
-            result = self._failure_handler.step(obs, state, force=True)
-            if timeout and (result is None or result.action == ACTION_CONTINUE):
-                window.unknown_checks += 1
-                if window.unknown_checks == 2 and state.current_subgoal_idx < len(state.subgoals)-1:
-                    result = HandlerResult(STATUS_FAILURE, ACTION_REPLAN, "unresolved placement timeout")
-            if result:
-                self._execute_handler_result(obs, state, result)
-        else:
-            window.unknown_checks = 0
-            self._failure_handler.mark_checked(step)
-            if verdict == "stable":
-                self._execute_handler_result(obs, state, HandlerResult("complete", ACTION_NEXT),
-                                             source="vision", evidence=refs)
-            elif state.semantic_summary:
-                state.semantic_summary.record(skill, step, "vision", "in_progress", refs)
-        return True
-
     def _execute_handler_result(
         self,
         obs: dict,
         state: SessionState,
-        result: HandlerResult, *, source="vlm", evidence=None,
+        result: HandlerResult,
     ) -> tuple[dict, SessionState]:
         """Execute the action from a :class:`HandlerResult`.
 
@@ -1241,15 +1156,6 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
         sg_idx = state.current_subgoal_idx
         sg = state.subgoals[sg_idx] if state.subgoals else "?"
 
-        if state.semantic_summary:
-            ref = evidence if evidence is not None else f"vlm_detect@{state.episode_step}"
-            state.semantic_summary.conflict(result.reason, state.episode_step, ref)
-            if result.action == ACTION_NEXT or result.action == ACTION_REPLAN:
-                status = ("attempt_failed" if result.action == ACTION_REPLAN else
-                          "observed_complete" if source == "vision" else "model_complete")
-                occurrence = (sg_idx, state.step_at_subgoal_start)
-                state.semantic_summary.record(sg, state.episode_step, source, status, ref,
-                                              result.reason, occurrence=occurrence)
         # VLMFailureHandler.step() already emitted a "vlm_detect" event
         # carrying status / action / reason / vlm_latency_s / vlm_raw —
         # no need to duplicate it here.  (Was previously logged as
@@ -3425,8 +3331,6 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
 
         Called after any subgoal change (advance, replan, recovery).
         """
-        if state.placement_window:
-            state.placement_window.reset()
         state.step_at_subgoal_start = state.episode_step
         state.step_at_last_check = state.episode_step
         self._failure_retries = 0
@@ -3495,8 +3399,6 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
 
     def _advance_subgoal(self, obs: dict, state: SessionState) -> None:
         """Move to the next subgoal.  Does NOT log — caller logs."""
-        if state.placement_window or state.semantic_summary:
-            state.flush_actions = True
         state.current_subgoal_idx += 1
         new_sg = state.subgoals[state.current_subgoal_idx]
         state.rewritten_instruction = new_sg
@@ -3551,8 +3453,6 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
                 f"\nORIGINAL SUBGOAL LIST (select ONLY from these, "
                 f"using the exact wording):\n{numbered}\n"
             )
-        if state.semantic_summary:
-            text += state.semantic_summary.prompt() + "\n"
         if regression_context:
             text += (
                 f"\n⚠️ SUBTASK REGRESSION DETECTED by the physics "
