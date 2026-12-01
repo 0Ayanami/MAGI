@@ -217,7 +217,8 @@ def main():
         "XLA_PYTHON_CLIENT_MEM_FRACTION": ".70", "JAX_PLATFORMS": "cuda",
         "XLA_FLAGS": f"--xla_gpu_cuda_data_dir={stage}/openpi-env/lib/python3.11/site-packages/nvidia/cuda_nvcc",
         "OMP_NUM_THREADS": "3", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "3",
-        "PYTHONUNBUFFERED": "1", "VOLO_QWEN_NONTHINKING": "1", "IMAGEIO_FFMPEG_EXE": "/usr/bin/ffmpeg",
+        "PYTHONUNBUFFERED": "1", "VOLO_QWEN_NONTHINKING": "1", "VOLO_RSI_IPV4": "1",
+        "IMAGEIO_FFMPEG_EXE": "/usr/bin/ffmpeg",
     }
     commands = [
         [str(stage / "openpi-env/bin/python"), "scripts/rsi_policy.py", "--port",

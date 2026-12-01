@@ -605,6 +605,11 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
             kwargs: dict = {}
             if getattr(self, "rsi_policy", None) is not None:
                 kwargs.update(max_retries=0, timeout=90)
+                if os.environ.get("VOLO_RSI_IPV4") == "1":
+                    import httpx2
+
+                    transport = httpx2.HTTPTransport(local_address="0.0.0.0")
+                    kwargs["http_client"] = httpx2.Client(transport=transport)
             if self.config.vlm_base_url:
                 kwargs["base_url"] = self.config.vlm_base_url
             # Resolve API key: explicit config > VLM_API_KEY > OPENAI_API_KEY
