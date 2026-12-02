@@ -478,6 +478,43 @@ def summarize_independent_physics(goals: list, steps: list[dict]) -> dict:
     return {"held_intervals": intervals, "goals": goal_summary}
 
 
+@dataclasses.dataclass(frozen=True)
+class RsiCameraFrame:
+    sim_step: int
+    observation_wall_time_s: float
+    observation_phase: str
+    primary: np.ndarray
+    wrist: np.ndarray
+
+
+def save_rsi_camera_archive(directory: pathlib.Path, frames: list[RsiCameraFrame]) -> None:
+    """Save the two wire RGB views losslessly, with a shared observation index."""
+    for camera in ("primary", "wrist"):
+        path = directory / f"rollout_{camera}_camera.mkv"
+        temporary_path = path.with_suffix(".partial.mkv")
+        with imageio.get_writer(
+            str(temporary_path), format="FFMPEG", fps=10, codec="ffv1",
+            pixelformat="bgr0", macro_block_size=1,
+        ) as writer:
+            for frame in frames:
+                writer.append_data(getattr(frame, camera))
+        if temporary_path.stat().st_size == 0:
+            raise OSError(f"Empty {camera} camera recording")
+        temporary_path.replace(path)
+
+    index_path = directory / "camera_frames.jsonl"
+    temporary_index = index_path.with_suffix(".partial.jsonl")
+    with temporary_index.open("w", encoding="utf-8") as index:
+        for position, frame in enumerate(frames):
+            index.write(json.dumps({
+                "frame_index": position,
+                "sim_step": frame.sim_step,
+                "observation_wall_time_s": frame.observation_wall_time_s,
+                "observation_phase": frame.observation_phase,
+            }) + "\n")
+    temporary_index.replace(index_path)
+
+
 # ──────────────────────────────────────────────────────────────────
 # Main evaluation loop
 # ──────────────────────────────────────────────────────────────────
@@ -703,6 +740,7 @@ def eval_libero(args: Args) -> None:
                 init_idx = episode_idx % max(len(initial_states), 1)
             init_state = initial_states[init_idx]
             obs = env.set_init_state(init_state)
+            observation_wall_time_s = time.time() if args.rsi_audit else 0.0
 
             if args.score_placements:
                 raw_env = getattr(env, "env", env)
@@ -720,6 +758,7 @@ def eval_libero(args: Args) -> None:
             video_initialised = False
             pending_raw: list = []
             pending_annot: list = []  # (raw_full, step, response)
+            rsi_camera_frames: list[RsiCameraFrame] = []
 
             episode_metadata: dict = {
                 "task_id": task_id,
@@ -753,6 +792,8 @@ def eval_libero(args: Args) -> None:
                     # Wait for objects to settle in sim.
                     if t < args.num_steps_wait:
                         obs, reward, done, info = env.step(LIBERO_DUMMY_ACTION)
+                        if args.rsi_audit:
+                            observation_wall_time_s = time.time()
                         t += 1
                         continue
 
@@ -797,6 +838,11 @@ def eval_libero(args: Args) -> None:
                         "observation/image_raw", raw_frame
                     )
                     replay_images.append(raw_frame)
+                    if args.rsi_audit:
+                        rsi_camera_frames.append(RsiCameraFrame(
+                            t, observation_wall_time_s, "pre_action",
+                            wire_obs["observation/image_raw"], wire_obs["observation/wrist_image_raw"],
+                        ))
 
                     if not action_plan:
                         # ── Query orchestrator proxy for actions ──
@@ -916,6 +962,8 @@ def eval_libero(args: Args) -> None:
                                           ).tolist() for p in goals],
                         }
                     obs, reward, done, info = env.step(action.tolist())
+                    if args.rsi_audit:
+                        observation_wall_time_s = time.time()
                     action_steps += 1
                     if args.score_placements:
                         score_row["after"] = [bool(raw_env._eval_predicate(p)) for p in goals]
@@ -1044,20 +1092,27 @@ def eval_libero(args: Args) -> None:
 
             results.append(episode_metadata)
 
+            if args.rsi_audit and action_steps and infrastructure_error is None:
+                try:
+                    final_wire = build_wire_obs(obs, task_description, args.resize_size)
+                    endpoint_step = args.num_steps_wait + action_steps
+                    rsi_camera_frames.append(RsiCameraFrame(
+                        endpoint_step, observation_wall_time_s, "endpoint",
+                        final_wire["observation/image_raw"], final_wire["observation/wrist_image_raw"],
+                    ))
+                    if raw_writer is not None:
+                        raw_writer.add_frame(final_wire["observation/image"])
+                        annotated_writer.add_frame(
+                            final_wire["observation/image_raw"],
+                            step=endpoint_step, response=last_response,
+                        )
+                except Exception as e:
+                    logger.error("  RSI endpoint image save failed: %s", e)
+
             # Close video writers (no-op if never initialised).
             if raw_writer is not None:
                 try:
-                    try:
-                        if args.rsi_audit and action_steps and infrastructure_error is None:
-                            final_wire = build_wire_obs(obs, task_description, args.resize_size)
-                            raw_writer.add_frame(final_wire["observation/image"])
-                            annotated_writer.add_frame(
-                                final_wire["observation/image_raw"],
-                                step=args.num_steps_wait + action_steps,
-                                response=last_response,
-                            )
-                    finally:
-                        raw_writer.close()
+                    raw_writer.close()
                 except Exception as e:
                     logger.debug(f"  Raw video close failed: {e}")
             if annotated_writer is not None:
@@ -1065,6 +1120,16 @@ def eval_libero(args: Args) -> None:
                     annotated_writer.close(success=done)
                 except Exception as e:
                     logger.debug(f"  Annotated video close failed: {e}")
+
+            if args.rsi_audit and action_steps and infrastructure_error is None:
+                try:
+                    if len(rsi_camera_frames) != action_steps + 1:
+                        raise ValueError("Paired camera archive is missing its endpoint")
+                    save_rsi_camera_archive(pathlib.Path(episode_metadata["episode_log_dir"]), rsi_camera_frames)
+                    episode_metadata["camera_frame_count"] = len(rsi_camera_frames)
+                except Exception as e:
+                    episode_metadata["camera_archive_error"] = f"{type(e).__name__}: {e}"
+                    logger.error("  RSI camera archive failed: %s", e)
 
             # Per-episode eval-side metadata next to videos under the
             # proxy's episode log dir.
