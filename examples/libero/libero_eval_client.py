@@ -453,6 +453,34 @@ def get_max_steps(task_suite_name: str) -> int:
     return 400
 
 
+def placement_audit_row(env, goals: list, step: int, instruction: str | None) -> dict:
+    """Read BDDL truth and record optional physical measurements for movable bodies."""
+    satisfied = [bool(env._eval_predicate(goal)) for goal in goals]
+    held: list[bool | None] = []
+    relative: list[list[float] | None] = []
+    for goal in goals:
+        subject = env.objects_dict.get(goal[1]) if len(goal) > 1 else None
+        destination = env.objects_dict.get(goal[2]) if len(goal) == 3 else None
+        held.append(
+            bool(env._check_grasp(env.robots[0].gripper, subject.contact_geoms))
+            if subject is not None else None
+        )
+        if subject is not None and destination is not None:
+            subject_position = env.sim.data.get_body_xpos(subject.root_body)
+            destination_position = env.sim.data.get_body_xpos(destination.root_body)
+            relative.append((subject_position - destination_position).tolist())
+        else:
+            relative.append(None)
+    return {
+        "step": step,
+        "instruction": instruction,
+        "goals": goals,
+        "satisfied": satisfied,
+        "held": held,
+        "relative": relative,
+    }
+
+
 def summarize_independent_physics(goals: list, steps: list[dict]) -> dict:
     """Summarize contact and predicate observations taken after each action."""
     intervals: list[dict] = []
@@ -951,16 +979,9 @@ def eval_libero(args: Args) -> None:
                     # Pop next action and execute in environment.
                     action = action_plan.popleft()
                     if args.score_placements:
-                        score_row = {
-                            "step": t, "instruction": last_response.get("orchestrator_instruction"),
-                            "goals": goals, "satisfied": [bool(raw_env._eval_predicate(p)) for p in goals],
-                            "held": [bool(raw_env._check_grasp(raw_env.robots[0].gripper,
-                                                              raw_env.objects_dict[p[1]].contact_geoms))
-                                     for p in goals],
-                            "relative": [(raw_env.sim.data.get_body_xpos(raw_env.objects_dict[p[1]].root_body)
-                                          - raw_env.sim.data.get_body_xpos(raw_env.objects_dict[p[2]].root_body)
-                                          ).tolist() for p in goals],
-                        }
+                        score_row = placement_audit_row(
+                            raw_env, goals, t, last_response.get("orchestrator_instruction"),
+                        )
                     obs, reward, done, info = env.step(action.tolist())
                     if args.rsi_audit:
                         observation_wall_time_s = time.time()
@@ -974,7 +995,8 @@ def eval_libero(args: Args) -> None:
                                 if raw_env._check_grasp(gripper, obj.contact_geoms)
                             ]
                             score_row["held_after"] = [
-                                p[1] in score_row["grasped_objects_after"] for p in goals
+                                goal[1] in score_row["grasped_objects_after"] if held is not None else None
+                                for goal, held in zip(goals, score_row["held"], strict=True)
                             ]
                         episode_metadata.setdefault("executed_steps", []).append(score_row)
 
