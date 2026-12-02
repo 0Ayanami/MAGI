@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from rsi_iter_propose import (
-    atomic_json, clean_events, endpoint_url, file_digest, policy_values, read_frame_index,
+    OBSERVABLE_FIELDS, atomic_json, endpoint_url, file_digest, policy_values, read_frame_index,
     read_json, updated_policy, visible_history, workspace_path,
 )
 from rsi_propose import BASELINE, MODEL, digest, json_bytes, now, parse_proposal, snapshot_sources
@@ -21,6 +21,12 @@ VIDEO_FPS = 10
 CAMERAS = ("primary", "wrist")
 MAX_APPENDIX_CHARS = 850
 MAX_REASON_CHARS = 1400
+TRACE_FIELDS = OBSERVABLE_FIELDS | {
+    "decompose": (*OBSERVABLE_FIELDS["decompose"], "instruction", "vlm_latency_s"),
+    "vlm_detect": (*OBSERVABLE_FIELDS["vlm_detect"], "grasp_target", "vlm_latency_s", "step_count"),
+    "cloud_request": ("model",),
+    "cloud_response": ("model", "served_model", "input_tokens", "output_tokens", "tokens"),
+}
 REASON_PROMPT = f"""Diagnose why the recorded robot episode failed. The only inputs are its task instruction, final failure and raw observable trajectory. Consider the complete primary and wrist videos, the actual action stream, and the decision logs. Identify the strongest plausible proximate cause from these observations. Treat cloud decisions as hypotheses and say when evidence is uncertain. Write a concise standalone textual reason at most {MAX_REASON_CHARS} characters, with no image, transcript, event table, task ID, patch, or recommendations for the next attempt. Output only JSON with one key: {{"reason":"..."}}."""
 
 IMPROVEMENT_PROMPT = f"""依据你收到的材料，找出一个可由编排层修复的问题，提出一项最小、可执行、跨回合保留的修改。说明证据、触发条件、预计改变的实际指令或决策，以及可能受影响的正常行为。证据不足时可以返回不修改。
@@ -32,6 +38,22 @@ Return one JSON object with keys decision, evidence, trigger, expected_change, a
 
 def json_text(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def trace_events(path):
+    events = []
+    for row in map(json.loads, path.read_bytes().splitlines()):
+        kind = row["type"]
+        if kind not in TRACE_FIELDS:
+            continue
+        step = row["sim_step"]
+        if type(step) is not int or (events and step < events[-1]["sim_step"]):
+            raise ValueError("Observable decision events were recorded out of sequence")
+        events.append({"event": kind, "sim_step": step, "timestamp": row["timestamp"],
+                       **{k: row[k] for k in TRACE_FIELDS[kind] if k in row}})
+    if not any(e["event"] == "skill_dispatch" for e in events):
+        raise ValueError("Execution trace is missing actual skill dispatches")
+    return events
 
 
 def checked_controls(path, frames):
@@ -63,7 +85,7 @@ def encode_video(source, destination, ffmpeg, observations):
     subprocess.run([
         str(ffmpeg), "-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-i", str(source),
         "-map", "0:v:0", "-map_metadata", "-1", "-an", "-c:v", "libx264", "-crf", "15",
-        "-pix_fmt", "yuv420p", "-threads", "1", "-fps_mode", "passthrough", "-movflags", "+faststart",
+        "-pix_fmt", "yuv420p", "-threads", "1", "-vsync", "0", "-movflags", "+faststart",
         str(temporary),
     ], check=True, capture_output=True)
     ffprobe = Path(ffmpeg).with_name("ffprobe.exe" if str(ffmpeg).endswith(".exe") else "ffprobe")
@@ -115,7 +137,7 @@ def full_trace(directory, episode_dir, *, ffmpeg):
         if steps != list(range(steps[0], steps[-1] + 1)):
             raise ValueError("Full trace needs consecutive camera observations for every policy step")
         controls = checked_controls(episode_files["executed_controls.jsonl"], observations)
-        events = clean_events(episode_files["rewrites.jsonl"].read_bytes())
+        events = trace_events(episode_files["rewrites.jsonl"])
         dispatch_count = sum(e["event"] == "skill_dispatch" for e in events)
         trace = {
             "observations": observations, "executed_controls": controls, "events": events,
