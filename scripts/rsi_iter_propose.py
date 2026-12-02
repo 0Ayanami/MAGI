@@ -303,12 +303,14 @@ def record_model_response(folder, call, raw, recovery=None):
             updated_policy({"prompts": {}}, candidate)
             if recovery is not None:
                 patch = candidate["patch"]
-                if (candidate["decision"] != "modify" or patch["target"] != recovery["target"]
-                        or len(patch["instruction"]) > recovery["max_appendix_chars"]):
-                    raise ValueError("Format recovery changed the candidate stage or exceeded its appendix budget")
+                if candidate["decision"] != "modify" or patch["target"] != recovery["target"]:
+                    raise ValueError("Format recovery changed the candidate stage")
+                call["recovered_appendix_chars"] = len(patch["instruction"])
+                call["compactness_target_met"] = len(patch["instruction"]) <= recovery["max_appendix_chars"]
             atomic_json(folder / "proposal.json", candidate)
             proposal = candidate
             call.update({"status": "complete", "schema_valid": True})
+            call.pop("error_type", None)
         except (AttributeError, ValueError, KeyError, TypeError) as exc:
             call.update({"status": "invalid_response", "error_type": type(exc).__name__})
     atomic_json(folder / "call.json", call)
