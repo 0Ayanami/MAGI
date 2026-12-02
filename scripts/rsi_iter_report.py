@@ -139,8 +139,13 @@ def task_rows(selected: list[dict], episodes: list[dict], cap: int) -> list[dict
 
 def proposal_rows(batch: Path, cases: dict) -> list[dict]:
     rows = []
-    for path in sorted((batch / "proposals").glob("*/r[0-9][0-9]/call.json")):
-        case, attempt = path.parent.parent.name, path.parent.name
+    directory = batch / "proposals"
+    originals = list(directory.glob("*/r[0-9][0-9]/call.json"))
+    recoveries = list(directory.glob("*/r[0-9][0-9]/format_retry/call.json"))
+    for path in sorted(originals + recoveries):
+        is_recovery = path.parent.name == "format_retry"
+        round_dir = path.parent.parent if is_recovery else path.parent
+        case, attempt = round_dir.parent.name, round_dir.name
         if case not in cases:
             raise ValueError(f"Unexpected improver call for {case}")
         applied = path.with_name("proposal.json")
@@ -149,6 +154,7 @@ def proposal_rows(batch: Path, cases: dict) -> list[dict]:
         call = read_json(path)
         rows.append({
             "case_id": case, "round": int(attempt[1:]), **call,
+            "proposal_attempt": "format_retry" if is_recovery else "initial",
             "decision": decision.get("decision"),
             "target": patch.get("target"),
             "call_file": path.relative_to(batch).as_posix(),
@@ -210,7 +216,7 @@ def summarize(batch: Path) -> dict:
          "A_status", "A_success_by_round", "C_runs", "C_first_success_round", "C_status",
          "C_success_by_round", "outcome"), tasks)
     write_csv(batch / "proposals.csv", (
-        "case_id", "round", "status", "decision", "target", "requested_model", "response_model",
+        "case_id", "round", "proposal_attempt", "status", "decision", "target", "requested_model", "response_model",
         "request_count", "input_tokens", "output_tokens", "total_tokens", "wall_seconds", "call_file",
         "proposal_file",
     ), proposals)

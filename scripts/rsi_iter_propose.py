@@ -7,6 +7,7 @@ import bisect
 import hashlib
 import json
 import math
+import re
 import time
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from rsi_propose import (
 
 STAGES = ("plan_prompt", "monitor_prompt", "replan_prompt")
 MAX_IMAGES = 64
+RECOVERY_MAX_APPENDIX = 850
 FRAME_RULE = (
     "Select first/last observation and the closest observation at each monitor/replan step and "
     "five simulator steps before/after. Resolve ties to the earlier observation, deduplicate, "
@@ -283,7 +285,7 @@ def pack_iteration(destination, episode_dir, *, task, current_policy, patch_hist
     return manifest
 
 
-def record_model_response(folder, call, raw):
+def record_model_response(folder, call, raw, recovery=None):
     call.update({"response_sha256": digest(raw), "schema_valid": False})
     proposal = None
     if call.get("http_status") is not None and not 200 <= call["http_status"] < 300:
@@ -299,6 +301,11 @@ def record_model_response(folder, call, raw):
                 raise ValueError("Diagnostic reply did not confirm the frozen model")
             candidate = parse_proposal(reply)
             updated_policy({"prompts": {}}, candidate)
+            if recovery is not None:
+                patch = candidate["patch"]
+                if (candidate["decision"] != "modify" or patch["target"] != recovery["target"]
+                        or len(patch["instruction"]) > recovery["max_appendix_chars"]):
+                    raise ValueError("Format recovery changed the candidate stage or exceeded its appendix budget")
             atomic_json(folder / "proposal.json", candidate)
             proposal = candidate
             call.update({"status": "complete", "schema_valid": True})
@@ -337,7 +344,7 @@ def submit_iteration(destination, *, key):
         raw = raw_path.read_bytes()
         if call.get("response_sha256", digest(raw)) != digest(raw):
             raise ValueError("Raw candidate response no longer matches the receipt")
-        return record_model_response(folder, call, raw)
+        return record_model_response(folder, call, raw, manifest.get("format_recovery"))
 
     started = time.perf_counter()
     try:
@@ -357,4 +364,70 @@ def submit_iteration(destination, *, key):
     temporary = raw_path.with_name(raw_path.name + ".writing")
     temporary.write_bytes(response.content)
     temporary.replace(raw_path)
-    return record_model_response(folder, call, response.content)
+    return record_model_response(folder, call, response.content, manifest.get("format_recovery"))
+
+
+def recover_truncated_iteration(directory, *, key):
+    """Ask the same snapshot to compact one verifiably truncated candidate."""
+    directory = workspace_path(directory)
+    call_path = directory / "call.json"
+    raw_path = directory / "response_raw.json"
+    outcome = {"status": "not_eligible", "proposal": None, "usage": None}
+    if not call_path.is_file() or not raw_path.is_file():
+        return outcome
+    call = read_json(call_path)
+    if call.get("status") != "invalid_response" or call.get("http_status") != 200:
+        return outcome
+    frozen = read_json(directory / "input_manifest.json")
+    original_request = (directory / "request.json").read_bytes()
+    original_response = raw_path.read_bytes()
+    request_sha = digest(original_request)
+    response_sha = digest(original_response)
+    if (request_sha != frozen["request_sha256"] or request_sha != call["request_sha256"]
+            or response_sha != call["response_sha256"] or call["request_count"] != 1):
+        raise ValueError("Cannot recover a response that differs from its frozen request or receipt")
+    request = json.loads(original_request)
+    response = json.loads(original_response)
+    choices = response.get("choices", [])
+    if (len(choices) != 1 or choices[0].get("finish_reason") != "length"
+            or response.get("model") != request["model"] or request["model"] != frozen["model"]
+            or (response.get("usage") or {}).get("completion_tokens") != request["max_tokens"]):
+        return outcome
+    partial = choices[0].get("message", {}).get("content")
+    if not isinstance(partial, str) or not re.search(r'(?<!\\)"decision"\s*:\s*"modify"', partial):
+        return outcome
+    target = re.search(r'(?<!\\)"patch"\s*:\s*\{\s*"target"\s*:\s*"([a-z_]+)"', partial)
+    if target is None or target[1] not in STAGES:
+        return outcome
+
+    folder = directory / "format_retry"
+    recovery = {"target": target[1], "max_appendix_chars": RECOVERY_MAX_APPENDIX,
+                "parent_request_sha256": request_sha, "parent_response_sha256": response_sha}
+    messages = request["messages"]
+    messages[0]["content"] += (
+        "\n\nFormat recovery only. The original candidate was cut off at the output-token limit. "
+        "The user content includes its truncated text as data. Preserve that candidate's diagnosis, "
+        "decision, trigger, expected change and risk. Do not diagnose again, change its behavior, "
+        "or select a different stage. Return only the original JSON schema with brief explanations "
+        f"and patch.target set to {target[1]}. The patch.instruction must contain only the new "
+        f"appendix, at most {RECOVERY_MAX_APPENDIX} characters. Omit the stock prompt, stock output "
+        "schema and illustrative examples. Complete the existing edit as concisely as possible."
+    )
+    messages[1]["content"].append({"type": "text", "text": json_bytes({
+        "truncated_candidate": partial,
+    }).decode("utf-8")})
+    body = json_bytes(request)
+    manifest_path = folder / "input_manifest.json"
+    signature = {"endpoint": frozen["endpoint"], "model": frozen["model"],
+                 "request_sha256": digest(body), "request_bytes": len(body), "format_recovery": recovery}
+    if manifest_path.is_file():
+        manifest = read_json(manifest_path)
+        if any(manifest.get(field) != value for field, value in signature.items()):
+            raise ValueError("Saved format recovery input differs from the original frozen candidate")
+    else:
+        if (folder / "call.json").exists():
+            raise ValueError("Format recovery reserved a call without a verifiable input")
+        folder.mkdir(exist_ok=True)
+        (folder / "request.json").write_bytes(body)
+        atomic_json(manifest_path, {**signature, "packed_at": now()})
+    return submit_iteration(folder, key=key)

@@ -135,16 +135,19 @@ class Campaign:
         return selected
 
     def propose(self, case, step, episode_path, episode, policy, history):
-        from rsi_iter_propose import pack_iteration, submit_iteration, updated_policy
+        from rsi_iter_propose import (
+            pack_iteration, recover_truncated_iteration, submit_iteration, updated_policy,
+        )
 
         if episode["success"] is not False:
             raise ValueError("Candidate diagnosis requires an independently failed episode")
         directory = self.batch / "proposals" / case["case_id"] / f"r{step:02d}"
-        if not (directory / "input_manifest.json").is_file():
-            pack_iteration(directory, episode_path.parent, task=episode["task_description"],
-                           current_policy=policy, patch_history=history, model=self.freeze["model"],
-                           endpoint=self.freeze["base_url"], failed=True)
+        pack_iteration(directory, episode_path.parent, task=episode["task_description"],
+                       current_policy=policy, patch_history=history, model=self.freeze["model"],
+                       endpoint=self.freeze["base_url"], failed=True)
         submission = submit_iteration(directory, key=self.key)
+        if submission["status"] == "invalid_response":
+            submission = recover_truncated_iteration(directory, key=self.key)
         if submission["status"] != "complete":
             raise RuntimeError(f"{case['case_id']} round {step}: diagnosis {submission['status']}")
         proposal = submission["proposal"]
