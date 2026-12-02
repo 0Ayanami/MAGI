@@ -76,7 +76,7 @@ def launch(stack, command, stream, env):
     return process
 
 
-def trial(batch, row, frozen, args, commands, env, key, *, policy_path=None, cancel=None):
+def trial(batch, row, frozen, args, commands, env, key, *, policy_path=None, cancel=None, require_controls=False):
     trial_dir = batch / "trials" / row["trial"]
     trial_dir.mkdir(parents=True, exist_ok=True)
     previous = sorted(trial_dir.glob("attempt-*"))
@@ -153,6 +153,8 @@ def trial(batch, row, frozen, args, commands, env, key, *, policy_path=None, can
                     or episode.get("camera_frame_count") != episode["action_steps"] + 1
                     or any(not (metadata.parent / name).is_file() for name in camera_files)):
                 raise RuntimeError("Missing complete two-camera observation archive")
+            if require_controls and not (metadata.parent / "executed_controls.jsonl").is_file():
+                raise RuntimeError("Missing numerical control trace")
         event_log = metadata.with_name("rewrites.jsonl")
         events = [json.loads(line) for line in event_log.read_text(encoding="utf-8").splitlines()]
         if any(event["type"] == "cloud_error" for event in events):

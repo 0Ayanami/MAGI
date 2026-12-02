@@ -64,15 +64,15 @@ class Campaign:
             commands, env = runtime_commands(worker, stage, checkpoint)
             self.runners[gpu] = worker, commands, env
 
-    def run_trial(self, case, gpu, round_index, arm, policy):
+    def run_trial(self, case, gpu, round_index, arm, policy, *, phase=None, require_controls=False):
         if self.cancel.is_set():
             raise RuntimeError("Experiment interrupted")
         trial_id = f"{case['case_id']}-r{round_index:02d}-{arm}"
-        row = {**case, "trial": trial_id, "phase": "screen" if arm == "S" else "retry",
+        row = {**case, "trial": trial_id, "phase": phase or ("screen" if arm == "S" else "retry"),
                "round": round_index, "arm": arm}
         worker, commands, env = self.runners[gpu]
         if not trial(self.batch, row, self.freeze, worker, commands, env, self.key,
-                     policy_path=policy, cancel=self.cancel):
+                     policy_path=policy, cancel=self.cancel, require_controls=require_controls):
             raise RuntimeError(f"{trial_id} did not complete; see attempt logs")
         path, result = outcome(self.batch, trial_id)
         if (result["max_action_steps"] != case["max_action_steps"]
@@ -212,7 +212,7 @@ class Campaign:
             raise RuntimeError(f"Iterative phase interrupted or incomplete: {failures}")
 
 
-def main():
+def main(campaign_type=Campaign, *, expected_retries=5):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("screen", "iterate"))
     parser.add_argument("batch")
@@ -233,10 +233,10 @@ def main():
     if (freeze["commit"] != git_head(ROOT) or freeze["pool_sha256"] != digest(batch / "pool.json")
             or freeze["stock_sha256"] != digest(batch / "configs" / "stock.json")
             or freeze["model"] != args.model or freeze["base_url"] != args.base_url
-            or freeze["gpus"] != args.gpus):
+            or (freeze.get("gpus") is not None and freeze["gpus"] != args.gpus)):
         parser.error("Runtime does not match frozen registration")
     cases = pool["cases"]
-    if (pool["eligible_count"] != 8 or pool["max_retries"] != 5
+    if (pool["eligible_count"] != 8 or pool["max_retries"] != expected_retries
             or len(cases) < pool["eligible_count"]
             or len({case["case_id"] for case in cases}) != len(cases)
             or len({case["task_filter"] for case in cases}) != len(cases)
@@ -264,7 +264,7 @@ def main():
         for gpu in sorted(args.gpus):
             lock = locks.enter_context((stage / "tmp" / f"gpu-{gpu}.lock").open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        campaign = Campaign(batch, args, freeze, stage, checkpoint, key, cancel)
+        campaign = campaign_type(batch, args, freeze, stage, checkpoint, key, cancel)
         if args.phase == "screen":
             campaign.screen()
         else:

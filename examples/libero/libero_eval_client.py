@@ -50,6 +50,7 @@ import math
 import pathlib
 import random
 import time
+from collections.abc import Iterable
 
 import imageio
 import numpy as np
@@ -515,6 +516,14 @@ class RsiCameraFrame:
     wrist: np.ndarray
 
 
+def write_rsi_jsonl(path: pathlib.Path, rows: Iterable[dict]) -> None:
+    temporary_path = path.with_suffix(".partial.jsonl")
+    with temporary_path.open("w", encoding="utf-8") as output:
+        for row in rows:
+            output.write(json.dumps(row) + "\n")
+    temporary_path.replace(path)
+
+
 def save_rsi_camera_archive(directory: pathlib.Path, frames: list[RsiCameraFrame]) -> None:
     """Save the two wire RGB views losslessly, with a shared observation index."""
     for camera in ("primary", "wrist"):
@@ -530,17 +539,29 @@ def save_rsi_camera_archive(directory: pathlib.Path, frames: list[RsiCameraFrame
             raise OSError(f"Empty {camera} camera recording")
         temporary_path.replace(path)
 
-    index_path = directory / "camera_frames.jsonl"
-    temporary_index = index_path.with_suffix(".partial.jsonl")
-    with temporary_index.open("w", encoding="utf-8") as index:
-        for position, frame in enumerate(frames):
-            index.write(json.dumps({
-                "frame_index": position,
-                "sim_step": frame.sim_step,
-                "observation_wall_time_s": frame.observation_wall_time_s,
-                "observation_phase": frame.observation_phase,
-            }) + "\n")
-    temporary_index.replace(index_path)
+    write_rsi_jsonl(directory / "camera_frames.jsonl", (
+        {
+            "frame_index": position,
+            "sim_step": frame.sim_step,
+            "observation_wall_time_s": frame.observation_wall_time_s,
+            "observation_phase": frame.observation_phase,
+        }
+        for position, frame in enumerate(frames)
+    ))
+
+
+def execute_control(env, action: list[float], sim_step: int,
+                    control_phase: str, records: list[dict] | None):
+    """Apply the original control vector and log it only after the environment returns."""
+    if records is None:
+        return env.step(action)
+
+    row = {"sim_step": sim_step, "control_phase": control_phase, "action": action.copy()}
+    row["action_sent_wall_time_s"] = time.time()
+    outcome = env.step(action)
+    row["observation_wall_time_s"] = time.time()
+    records.append(row)
+    return outcome
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -787,6 +808,7 @@ def eval_libero(args: Args) -> None:
             pending_raw: list = []
             pending_annot: list = []  # (raw_full, step, response)
             rsi_camera_frames: list[RsiCameraFrame] = []
+            rsi_controls: list[dict] | None = [] if args.rsi_audit else None
 
             episode_metadata: dict = {
                 "task_id": task_id,
@@ -819,9 +841,11 @@ def eval_libero(args: Args) -> None:
                 try:
                     # Wait for objects to settle in sim.
                     if t < args.num_steps_wait:
-                        obs, reward, done, info = env.step(LIBERO_DUMMY_ACTION)
-                        if args.rsi_audit:
-                            observation_wall_time_s = time.time()
+                        obs, reward, done, info = execute_control(
+                            env, LIBERO_DUMMY_ACTION, t, "settling", rsi_controls,
+                        )
+                        if rsi_controls is not None:
+                            observation_wall_time_s = rsi_controls[-1]["observation_wall_time_s"]
                         t += 1
                         continue
 
@@ -982,9 +1006,11 @@ def eval_libero(args: Args) -> None:
                         score_row = placement_audit_row(
                             raw_env, goals, t, last_response.get("orchestrator_instruction"),
                         )
-                    obs, reward, done, info = env.step(action.tolist())
-                    if args.rsi_audit:
-                        observation_wall_time_s = time.time()
+                    obs, reward, done, info = execute_control(
+                        env, action.tolist(), t, "policy", rsi_controls,
+                    )
+                    if rsi_controls is not None:
+                        observation_wall_time_s = rsi_controls[-1]["observation_wall_time_s"]
                     action_steps += 1
                     if args.score_placements:
                         score_row["after"] = [bool(raw_env._eval_predicate(p)) for p in goals]
@@ -1152,6 +1178,16 @@ def eval_libero(args: Args) -> None:
                 except Exception as e:
                     episode_metadata["camera_archive_error"] = f"{type(e).__name__}: {e}"
                     logger.error("  RSI camera archive failed: %s", e)
+
+            if rsi_controls:
+                try:
+                    controls_dir = pathlib.Path(episode_metadata["episode_log_dir"])
+                    controls_dir.mkdir(parents=True, exist_ok=True)
+                    write_rsi_jsonl(controls_dir / "executed_controls.jsonl", rsi_controls)
+                    episode_metadata["control_record_count"] = len(rsi_controls)
+                except Exception as e:
+                    episode_metadata["control_archive_error"] = f"{type(e).__name__}: {e}"
+                    logger.error("  RSI control archive failed: %s", e)
 
             # Per-episode eval-side metadata next to videos under the
             # proxy's episode log dir.
