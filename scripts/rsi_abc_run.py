@@ -50,12 +50,22 @@ class ABCampaign(Campaign):
                     model=self.freeze["model"], endpoint=self.freeze["base_url"], key=self.key,
                     ffmpeg=self.freeze["ffmpeg"], failed=True,
                 )
-                if submission["status"] != "complete":
+                proposal = submission["proposal"]
+                usage = submission.get("usage") or {}
+                if (submission["status"] == "invalid_response" and usage.get("http_status") == 200
+                        and usage.get("response_model") == self.freeze["model"]
+                        and self.freeze.get("invalid_candidate_action") == "retain_policy"):
+                    frozen_write(folder / "deployment.json", {
+                        "status": "invalid_candidate_retained_policy",
+                        "request_sha256": usage["request_sha256"],
+                        "response_sha256": usage["response_sha256"],
+                    })
+                elif submission["status"] != "complete":
                     failed_calls[arm] = f"round {step}: {submission['status']}"
                     continue
-                proposal = submission["proposal"]
-                policies[arm] = updated_policy(policies[arm], proposal)
-                history[arm].append({"iteration": step, "patch": proposal["patch"]})
+                else:
+                    policies[arm] = updated_policy(policies[arm], proposal)
+                history[arm].append({"iteration": step, "patch": proposal["patch"] if proposal else None})
                 path = self.batch / "policies" / case["case_id"] / arm / f"r{step:02d}.json"
                 frozen_write(path, policies[arm])
                 _, ep_path, result = self.run_trial(case, gpu, step, arm, path, require_controls=True)

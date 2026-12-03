@@ -128,11 +128,22 @@ def read_calls(batch: Path, cases: dict, limit: int) -> list[dict]:
             raise ValueError(f"{path}: improver request digest differs from the receipt")
         answer = path.with_name("reason.json" if diagnosis else "proposal.json")
         parsed = read_json(answer) if answer.is_file() else {}
+        deployment_path = path.with_name("deployment.json")
+        deployment = None
+        if deployment_path.is_file():
+            receipt = read_json(deployment_path)
+            if (diagnosis or call["status"] != "invalid_response" or call.get("http_status") != 200
+                    or receipt != {"status": "invalid_candidate_retained_policy",
+                                   "request_sha256": call["request_sha256"],
+                                   "response_sha256": call["response_sha256"]}):
+                raise ValueError(f"{deployment_path}: retained policy receipt differs from the rejected candidate")
+            deployment = receipt["status"]
         result.append({
             **call,
             "case_id": case_id, "arm": arm, "round": round_num,
             "kind": "diagnosis" if diagnosis else "candidate",
             "decision": parsed.get("decision"), "target": (parsed.get("patch") or {}).get("target"),
+            "deployment": deployment,
             "call_file": path.relative_to(batch).as_posix(),
             "parsed_file": answer.relative_to(batch).as_posix() if answer.is_file() else None,
         })
@@ -283,9 +294,13 @@ def render_report(batch: Path, pool: dict, attempts: list[dict], episodes: list[
         trigger_cells.append(f"{len(active)} 个回合，{events} 次触发，{changes} 次当步文字变化" if records else "—")
     lines.append(f"| 候选进入执行接口 | 原版 | {trigger_cells[0]} | {trigger_cells[1]}"
                  " | 文字变化包括正常阶段切换与措辞差异 |")
+    retained = summary["retained_policy_after_invalid_candidate"]
+    if any(retained.values()):
+        lines.append(f"| 候选未通过校验，沿用原有配置 | — | {retained['B']} | {retained['C']}"
+                     " | 保留原始回复和部署记录，环境回合仍独立计分 |")
     links = [
         ("实验协议", "protocol.md"), ("任务登记", "pool.json"), ("冻结运行配置", "freeze.json"),
-        ("纳入记录", "admission.json"),
+        ("纳入记录", "admission.json"), ("无效候选处理记录", "amendment.md"),
         ("逐轮结果", "episodes.csv"), ("API 用量", "proposals.csv"),
         ("原始日志索引", "raw_log_index.json"), ("复现命令", "reproduce.md"),
         ("三端 Git 核验", "git_commits.json"),
@@ -328,7 +343,7 @@ def summarize(batch: Path) -> dict:
     ]
     write_csv(batch / "tasks.csv", task_fields, task_rows)
     write_csv(batch / "proposals.csv", (
-        "case_id", "arm", "round", "kind", "status", "decision", "target", "requested_model",
+        "case_id", "arm", "round", "kind", "status", "decision", "target", "deployment", "requested_model",
         "response_model", "request_count", "input_tokens", "output_tokens", "total_tokens", "wall_seconds",
         "call_file", "parsed_file",
     ), calls)
@@ -354,6 +369,10 @@ def summarize(batch: Path) -> dict:
         "scored_retries": sum(row["phase"] == "retry" for row in episodes),
         "infrastructure_attempts": sum(row["status"] == "infrastructure_error" for row in attempts),
         "provider_call_statuses": dict(Counter(row["status"] for row in calls)),
+        "retained_policy_after_invalid_candidate": {
+            arm: sum(row["arm"] == arm and row["deployment"] == "invalid_candidate_retained_policy" for row in calls)
+            for arm in "BC"
+        },
     }
     write_json(batch / "summary.json", summary)
     write_json(batch / "raw_log_index.json", {"schema": 1, "files": manifest(batch)})
