@@ -197,7 +197,7 @@ def checkpoint_manifest(stage, checkpoint, pinned, expected_digest):
     return manifest
 
 
-def runtime_commands(args, stage, checkpoint):
+def runtime_commands(args, stage, checkpoint, *, xla_memory_fraction=0.70, ffmpeg="/usr/bin/ffmpeg"):
     py = str(stage / "libero-env/bin/python")
     openpi = stage / "src/openpi"
     env = os.environ.copy() | {
@@ -211,11 +211,11 @@ def runtime_commands(args, stage, checkpoint):
         "JAX_COMPILATION_CACHE_DIR": str(stage / "cache/jax"),
         "HF_HUB_OFFLINE": "1", "MUJOCO_GL": "egl", "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONHASHSEED": "0", "CUDA_VISIBLE_DEVICES": str(args.gpu), "MUJOCO_EGL_DEVICE_ID": str(args.gpu),
-        "XLA_PYTHON_CLIENT_MEM_FRACTION": ".70", "JAX_PLATFORMS": "cuda",
+        "XLA_PYTHON_CLIENT_MEM_FRACTION": str(xla_memory_fraction), "JAX_PLATFORMS": "cuda",
         "XLA_FLAGS": f"--xla_gpu_cuda_data_dir={stage}/openpi-env/lib/python3.11/site-packages/nvidia/cuda_nvcc",
         "OMP_NUM_THREADS": "3", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "3",
         "PYTHONUNBUFFERED": "1", "VOLO_QWEN_NONTHINKING": "1", "VOLO_RSI_IPV4": "1",
-        "IMAGEIO_FFMPEG_EXE": "/usr/bin/ffmpeg",
+        "IMAGEIO_FFMPEG_EXE": str(ffmpeg),
     }
     commands = [
         [str(stage / "openpi-env/bin/python"), "scripts/rsi_policy.py", "--port",

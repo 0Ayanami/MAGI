@@ -61,7 +61,9 @@ class Campaign:
         for gpu in args.gpus:
             worker = argparse.Namespace(**vars(args), gpu=gpu, proxy_port=18220 + 2 * gpu,
                                         policy_port=18221 + 2 * gpu)
-            commands, env = runtime_commands(worker, stage, checkpoint)
+            commands, env = runtime_commands(worker, stage, checkpoint,
+                                             xla_memory_fraction=freeze["xla_memory_fraction"],
+                                             ffmpeg=freeze["ffmpeg"])
             self.runners[gpu] = worker, commands, env
 
     def run_trial(self, case, gpu, round_index, arm, policy, *, phase=None, require_controls=False):
@@ -251,11 +253,22 @@ def main(campaign_type=Campaign, *, expected_retries=5):
         parser.error("Provide the cloud credential on stdin")
     if len(set(args.gpus)) != len(args.gpus) or any(not 0 <= gpu <= 99 for gpu in args.gpus):
         parser.error("Use distinct physical GPU indices")
-    free = subprocess.check_output(
-        ["nvidia-smi", "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"], text=True,
+    fraction = freeze.get("xla_memory_fraction", 0.70)
+    min_free = freeze.get("gpu_min_free_mib", 18000)
+    ffmpeg = workspace_path(freeze["ffmpeg"]) if "ffmpeg" in freeze else Path("/usr/bin/ffmpeg")
+    if (type(fraction) not in (float, int) or not 0 < fraction <= 1
+            or type(min_free) is not int or min_free <= 0):
+        parser.error("Invalid frozen CUDA allocation settings")
+    if not ffmpeg.is_file() or not ffmpeg.with_name("ffprobe").is_file():
+        parser.error("The registered FFmpeg and FFprobe executables are missing")
+    freeze |= {"xla_memory_fraction": fraction, "gpu_min_free_mib": min_free, "ffmpeg": str(ffmpeg)}
+    stats = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=index,memory.total,memory.free", "--format=csv,noheader,nounits"],
+        text=True,
     )
-    gpu_free = dict(tuple(map(int, row.split(","))) for row in free.splitlines())
-    if any(gpu_free.get(gpu, 0) < 18000 for gpu in args.gpus):
+    devices = {gpu: (total, free) for gpu, total, free in (map(int, row.split(",")) for row in stats.splitlines())}
+    if any(gpu not in devices or devices[gpu][1] < max(min_free, devices[gpu][0] * fraction + 512)
+           for gpu in args.gpus):
         parser.error("A registered GPU has insufficient free memory to start the phase")
     cancel = Event()
     signal.signal(signal.SIGTERM, lambda *_: cancel.set())

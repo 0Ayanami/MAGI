@@ -26,10 +26,11 @@ class ABCampaign(Campaign):
         first_success = dict.fromkeys("BC")
         policies = {arm: STOCK for arm in "BC"}
         history = {arm: [] for arm in "BC"}
+        failed_calls = {}
         for step in range(2, 2 + self.pool["max_retries"]):
             order = "BC" if (case["order"] + step) % 2 == 0 else "CB"
             for arm in order:
-                if first_success[arm] is not None:
+                if first_success[arm] is not None or arm in failed_calls:
                     continue
                 if self.cancel.is_set():
                     raise RuntimeError("Experiment interrupted")
@@ -46,10 +47,12 @@ class ABCampaign(Campaign):
                 submission = propose_abc(
                     arm, folder, previous_file.parent, task=previous_result["task_description"],
                     current_policy=policies[arm], patch_history=history[arm],
-                    model=self.freeze["model"], endpoint=self.freeze["base_url"], key=self.key, failed=True,
+                    model=self.freeze["model"], endpoint=self.freeze["base_url"], key=self.key,
+                    ffmpeg=self.freeze["ffmpeg"], failed=True,
                 )
                 if submission["status"] != "complete":
-                    raise RuntimeError(f"{case['case_id']} {arm} round {step}: diagnosis {submission['status']}")
+                    failed_calls[arm] = f"round {step}: {submission['status']}"
+                    continue
                 proposal = submission["proposal"]
                 policies[arm] = updated_policy(policies[arm], proposal)
                 history[arm].append({"iteration": step, "patch": proposal["patch"]})
@@ -61,8 +64,10 @@ class ABCampaign(Campaign):
                 previous[arm] = ep_path, result
                 if result["success"]:
                     first_success[arm] = step
-            if all(value is not None for value in first_success.values()):
+            if all(first_success[arm] is not None or arm in failed_calls for arm in "BC"):
                 break
+        if failed_calls:
+            raise RuntimeError(f"{case['case_id']} has an incomplete branch: {failed_calls}")
         frozen_write(self.batch / "case_results" / f"{case['case_id']}.json", {
             "case_id": case["case_id"], "gpu": gpu, "first_success": first_success, "last_round": step,
         })
