@@ -50,6 +50,7 @@ import math
 import pathlib
 import random
 import time
+import uuid
 from collections.abc import Iterable
 
 import imageio
@@ -148,6 +149,8 @@ class Args:
     """Record BDDL predicates locally before executing actions for offline scoring."""
     rsi_audit: bool = False
     """Add scorer-only grasp and placement details to the rollout metadata."""
+    linked_trace: bool = False
+    """Join proxy plans and action chunks to executed controls and the evaluator outcome."""
     camera_calibration: bool = False
     """Send fixed camera calibration to the proxy for projecting proprioception."""
 
@@ -551,12 +554,15 @@ def save_rsi_camera_archive(directory: pathlib.Path, frames: list[RsiCameraFrame
 
 
 def execute_control(env, action: list[float], sim_step: int,
-                    control_phase: str, records: list[dict] | None):
+                    control_phase: str, records: list[dict] | None, *,
+                    trace_link: dict | None = None):
     """Apply the original control vector and log it only after the environment returns."""
     if records is None:
         return env.step(action)
 
     row = {"sim_step": sim_step, "control_phase": control_phase, "action": action.copy()}
+    if trace_link is not None:
+        row.update(trace_link)
     row["action_sent_wall_time_s"] = time.time()
     outcome = env.step(action)
     row["observation_wall_time_s"] = time.time()
@@ -572,6 +578,8 @@ def eval_libero(args: Args) -> None:
     """Run LIBERO evaluation through the VLM-orchestrator proxy."""
     if args.rsi_audit and (not args.score_placements or args.enable_gt_state):
         raise ValueError("RSI audit requires --score-placements and local-only ground truth")
+    if args.linked_trace and not args.rsi_audit:
+        raise ValueError("--linked-trace requires --rsi-audit")
     if args.rsi_audit:
         build_wire_obs._gt_seg_provider = None
         random.seed(args.seed)
@@ -824,7 +832,16 @@ def eval_libero(args: Args) -> None:
                 if video_out_fallback is not None else None
             )
             infrastructure_error = None
+            interrupted = False
             action_steps = 0
+            trace_id = uuid.uuid4().hex if args.linked_trace else None
+            trace_request_id = None
+            chunk_action_index = 0
+            if trace_id is not None:
+                episode_metadata["linked_trace"] = {
+                    "schema_version": 1,
+                    "trace_episode_id": trace_id,
+                }
             if args.rsi_audit:
                 episode_metadata.update({
                     "initial_state_index": init_idx,
@@ -871,6 +888,8 @@ def eval_libero(args: Args) -> None:
                     # calibrated estimate (8 steps/chunk) which is
                     # wrong for libero (5 steps/chunk → ~38% off).
                     wire_obs["__step"] = t
+                    if trace_id is not None:
+                        wire_obs["__trace_episode_id"] = trace_id
 
                     # Pack GT state for proxy's GT failure detector
                     if gt_exporter is not None:
@@ -980,6 +999,16 @@ def eval_libero(args: Args) -> None:
                             )
 
                         # Extract action chunk.
+                        if trace_id is not None:
+                            dispatch = response.get("orchestrator_trace")
+                            if (
+                                not isinstance(dispatch, dict)
+                                or dispatch.get("trace_episode_id") != trace_id
+                                or type(dispatch.get("trace_request_id")) is not int
+                            ):
+                                raise ValueError("Missing linked trace dispatch from the logging proxy")
+                            trace_request_id = dispatch["trace_request_id"]
+                            chunk_action_index = 0
                         action_chunk = response["actions"]
                         if len(action_chunk) < args.replan_steps:
                             logger.warning(
@@ -1006,9 +1035,18 @@ def eval_libero(args: Args) -> None:
                         score_row = placement_audit_row(
                             raw_env, goals, t, last_response.get("orchestrator_instruction"),
                         )
+                    trace_link = None
+                    if trace_id is not None:
+                        trace_link = {
+                            "trace_episode_id": trace_id,
+                            "trace_request_id": trace_request_id,
+                            "chunk_action_index": chunk_action_index,
+                        }
                     obs, reward, done, info = execute_control(
-                        env, action.tolist(), t, "policy", rsi_controls,
+                        env, action.tolist(), t, "policy", rsi_controls, trace_link=trace_link,
                     )
+                    if trace_link is not None:
+                        chunk_action_index += 1
                     if rsi_controls is not None:
                         observation_wall_time_s = rsi_controls[-1]["observation_wall_time_s"]
                     action_steps += 1
@@ -1048,6 +1086,11 @@ def eval_libero(args: Args) -> None:
 
                     t += 1
 
+                except KeyboardInterrupt:
+                    if trace_id is None:
+                        raise
+                    interrupted = True
+                    break
                 except Exception as e:
                     logger.error(f"Exception during episode: {e}")
                     infrastructure_error = f"{type(e).__name__}: {e}"
@@ -1061,7 +1104,9 @@ def eval_libero(args: Args) -> None:
             # (RoboCerebra parses goal.json and inspects per-object
             # progress).  Fall back to env.step's `done` for suites
             # that don't override.
-            if hasattr(task_suite, "compute_episode_success"):
+            if interrupted:
+                episode_success = None
+            elif hasattr(task_suite, "compute_episode_success"):
                 try:
                     episode_success = bool(
                         task_suite.compute_episode_success(env, task_id)
@@ -1088,6 +1133,13 @@ def eval_libero(args: Args) -> None:
             episode_metadata["duration_s"] = (
                 episode_metadata["end_time"] - episode_metadata["start_time"]
             )
+            if trace_id is not None:
+                trace_status = "completed"
+                if interrupted:
+                    trace_status = "interrupted"
+                elif infrastructure_error is not None:
+                    trace_status = "infrastructure_error"
+                episode_metadata["linked_trace"]["status"] = trace_status
             if args.rsi_audit:
                 episode_metadata["action_steps"] = action_steps
                 episode_metadata["infrastructure_error"] = infrastructure_error
@@ -1140,7 +1192,7 @@ def eval_libero(args: Args) -> None:
 
             results.append(episode_metadata)
 
-            if args.rsi_audit and action_steps and infrastructure_error is None:
+            if args.rsi_audit and action_steps and infrastructure_error is None and not interrupted:
                 try:
                     final_wire = build_wire_obs(obs, task_description, args.resize_size)
                     endpoint_step = args.num_steps_wait + action_steps
@@ -1169,7 +1221,7 @@ def eval_libero(args: Args) -> None:
                 except Exception as e:
                     logger.debug(f"  Annotated video close failed: {e}")
 
-            if args.rsi_audit and action_steps and infrastructure_error is None:
+            if args.rsi_audit and action_steps and infrastructure_error is None and not interrupted:
                 try:
                     if len(rsi_camera_frames) != action_steps + 1:
                         raise ValueError("Paired camera archive is missing its endpoint")
@@ -1195,10 +1247,17 @@ def eval_libero(args: Args) -> None:
                 try:
                     ep_dir = pathlib.Path(episode_metadata["episode_log_dir"])
                     ep_dir.mkdir(parents=True, exist_ok=True)
-                    with open(ep_dir / "eval_metadata.json", "w") as f:
+                    metadata_path = ep_dir / "eval_metadata.json"
+                    destination = metadata_path.with_suffix(".partial.json") if trace_id else metadata_path
+                    with destination.open("w", encoding="utf-8") as f:
                         json.dump(episode_metadata, f, indent=2, default=str)
+                    if trace_id:
+                        destination.replace(metadata_path)
                 except Exception as e:
                     logger.debug(f"  eval_metadata save failed: {e}")
+
+            if interrupted:
+                raise KeyboardInterrupt
 
             # Log progress.
             success_rate = total_successes / total_episodes * 100

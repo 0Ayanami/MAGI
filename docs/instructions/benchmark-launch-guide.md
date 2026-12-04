@@ -204,6 +204,23 @@ Key flags:
 
 ---
 
+### Linked episode trace
+
+Run the proxy with `--log-dir` and add `--score-placements --rsi-audit --linked-trace`
+to the LIBERO evaluator. Use `--video-out-path` to preserve evaluator metadata if the
+proxy fails before returning an episode directory.
+
+| Artifact | Trace fields |
+| --- | --- |
+| `rewrites.jsonl` | `trace_episode_id` isolates episodes. `trace_event_seq` orders proxy events within an episode. `trace_plan` records each active plan revision by `trace_plan_id`. `trace_dispatch` links the revision to a returned action chunk with `trace_request_id`, `sim_step`, action source, instruction, and chunk length. |
+| `executed_controls.jsonl` | Each completed policy control links to the response by episode and request ID. `chunk_action_index` is the zero-based offset into the action chunk. Settling controls have no dispatch ID. |
+| `camera_frames.jsonl` | In complete camera archives, join `pre_action` frames by `sim_step` and use the endpoint frame for the final post-action observation. |
+| `eval_metadata.json` | `linked_trace` records the schema version, episode ID and status. Use the evaluator's `success` as the environment verdict. Interrupted and infrastructure-error episodes carry a null verdict. A missing final record indicates an incomplete trace. |
+
+The proxy writes the dispatch before returning the action chunk. A dispatch records proposed
+controls. Use the evaluator control rows to determine which actions ran. The linked fields
+are opt-in and the existing RSI artifact readers can continue reading their original fields.
+
 ### LIBERO Standard (4 suites, 10 tasks each)
 
 The core benchmarks. 40 unique tasks total (no overlap with LIBERO-90).

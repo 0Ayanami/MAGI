@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import time
+from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
     from vlm_orchestrator.hitl import HITLState
 
 logger = logging.getLogger(__name__)
+_vlm_call_state: ContextVar[SessionState | None] = ContextVar("subgoal_vlm_call_state", default=None)
 
 # ======================================================================
 # Shared constants
@@ -633,8 +635,14 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
         for calls that need more room (e.g. recycle with many subgoals).
         """
         from vlm_orchestrator.vlm import chat_create
-        if getattr(self, "_call_state", None) is not None:
-            self._call_state.log({"type": "cloud_request", "model": self.config.vlm_model})
+        call_state = _vlm_call_state.get()
+        trace_call = {}
+        started = None
+        if call_state is not None:
+            if call_state.trace_episode_id is not None:
+                trace_call["vlm_call_id"] = call_state.trace_event_seq + 1
+                started = time.monotonic()
+            call_state.log({"type": "cloud_request", "model": self.config.vlm_model, **trace_call})
         try:
             response = chat_create(
                 self.client,
@@ -647,18 +655,21 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
                 ],
             )
         except Exception as error:
-            call_state = getattr(self, "_call_state", None)
-            if call_state is not None and getattr(self, "rsi_policy", None) is not None:
+            if started is not None:
+                trace_call["elapsed_s"] = time.monotonic() - started
+            if call_state is not None and (trace_call or getattr(self, "rsi_policy", None) is not None):
                 call_state.log({"type": "cloud_error", "error_type": type(error).__name__,
-                                "http_status": getattr(error, "status_code", None)})
+                                "http_status": getattr(error, "status_code", None), **trace_call})
             raise
-        if getattr(self, "_call_state", None) is not None:
+        if call_state is not None:
+            if started is not None:
+                trace_call["elapsed_s"] = time.monotonic() - started
             usage = getattr(response, "usage", None)
-            self._call_state.log({"type": "cloud_response", "model": self.config.vlm_model,
-                                  "served_model": getattr(response, "model", None),
-                                  "input_tokens": getattr(usage, "prompt_tokens", None),
-                                  "output_tokens": getattr(usage, "completion_tokens", None),
-                                  "tokens": getattr(usage, "total_tokens", None)})
+            call_state.log({"type": "cloud_response", "model": self.config.vlm_model,
+                            "served_model": getattr(response, "model", None),
+                            "input_tokens": getattr(usage, "prompt_tokens", None),
+                            "output_tokens": getattr(usage, "completion_tokens", None),
+                            "tokens": getattr(usage, "total_tokens", None), **trace_call})
         choice = response.choices[0]
         if choice.finish_reason == "length":
             logger.warning(
@@ -801,17 +812,20 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
     def process(
         self, obs: dict, state: SessionState
     ) -> tuple[dict, SessionState]:
-        self._call_state = state  # process() and cloud requests are synchronous
         prompt = self.ctx.get_prompt(obs)
         if prompt is None:
             return obs, state
 
-        if self._is_new_episode(obs, state):
-            obs, state = self._on_new_episode(obs, state, prompt)
-        else:
-            obs, state = self._on_step(obs, state)
+        call_context = _vlm_call_state.set(state)
+        try:
+            if self._is_new_episode(obs, state):
+                obs, state = self._on_new_episode(obs, state, prompt)
+            else:
+                obs, state = self._on_step(obs, state)
 
-        return self._post_process(obs, state)
+            return self._post_process(obs, state)
+        finally:
+            _vlm_call_state.reset(call_context)
 
     def _on_new_episode(
         self, obs: dict, state: SessionState, prompt: str,

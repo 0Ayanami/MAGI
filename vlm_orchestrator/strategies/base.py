@@ -131,6 +131,10 @@ class SessionState:
 
     # --- Structured log entries (drained by proxy after each process()) ---
     log_entries: list[dict] = field(default_factory=list)
+    trace_episode_id: str | None = None
+    trace_event_seq: int = 0
+    trace_plan_id: int = 0
+    trace_plan: tuple[bool, tuple[str, ...]] | None = None
 
     # --- Passive GT metric entries (drained to metrics.jsonl by proxy) ---
     metric_entries: list[dict] = field(default_factory=list)
@@ -150,6 +154,14 @@ class SessionState:
         entry.setdefault("timestamp", time.time())
         entry.setdefault("episode_id", self.episode_id)
         entry.setdefault("sim_step", self.episode_step)
+        if self.trace_episode_id is not None:
+            self.trace_event_seq += 1
+            entry.update(
+                trace_episode_id=self.trace_episode_id,
+                trace_request_id=self.infer_count,
+                trace_event_seq=self.trace_event_seq,
+                monotonic_ns=time.monotonic_ns(),
+            )
         self.log_entries.append(entry)
 
     def log_metric(self, event) -> None:

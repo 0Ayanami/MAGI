@@ -463,6 +463,9 @@ class OrchestratorProxy:
                 # episode even when the prompt is unchanged (e.g. same
                 # task, different trial).
                 episode_marker = obs.pop("__episode_id", None)
+                trace_id = obs.pop("__trace_episode_id", None)
+                if not isinstance(trace_id, str) or not trace_id or not self.config.log_dir:
+                    trace_id = None
 
                 # Stable per-task slug from the eval client.  Used in
                 # place of slugifying the prompt for episode-dir naming
@@ -519,6 +522,10 @@ class OrchestratorProxy:
                 )
                 if episode_marker is not None:
                     self._last_episode_marker = episode_marker
+                if trace_id is not None:
+                    # The opt-in evaluator sends a fresh episode ID for each
+                    # trial, including consecutive trials with the same prompt.
+                    is_new_episode = trace_id != state.trace_episode_id
                 if is_new_episode:
                     # Finalize the PREVIOUS episode before rotating to
                     # the next one.  The session-end ``finally`` block
@@ -595,6 +602,11 @@ class OrchestratorProxy:
                     except Exception:
                         logger.exception("[task_failure_logger] start failed")
 
+                    state.trace_event_seq = 0
+                    state.trace_plan_id = 0
+                    state.trace_plan = None
+                state.trace_episode_id = trace_id
+
                 # ---- Orchestration strategy ----
                 # Run in a thread so that long-running VLM API calls
                 # inside process() don't block the asyncio event loop.
@@ -603,6 +615,17 @@ class OrchestratorProxy:
                 obs, state = await asyncio.to_thread(
                     self.config.strategy.process, obs, state,
                 )
+                if trace_id is not None:
+                    plan = (state.subgoals_ordered, tuple(state.subgoals))
+                    if plan != state.trace_plan:
+                        state.trace_plan = plan
+                        state.trace_plan_id += 1
+                        state.log({
+                            "type": "trace_plan",
+                            "trace_plan_id": state.trace_plan_id,
+                            "subgoals": list(state.subgoals),
+                            "ordered": state.subgoals_ordered,
+                        })
 
                 # Aspect-1: passive failure log.  Reads ``obs["gt_state"]``
                 # (if present) and emits structured events.  Side-effect
@@ -658,6 +681,7 @@ class OrchestratorProxy:
                     )
                 }
 
+                action_started = time.monotonic() if trace_id is not None else None
                 # ---- grasp_with_tool: bypass VLA ----
                 # When a planned grasp is active, generate actions
                 # locally instead of forwarding to the VLA server.
@@ -665,6 +689,7 @@ class OrchestratorProxy:
                     getattr(state, "grasp_tool_active", False)
                     and state.grasp_tool_executor is not None
                 ):
+                    action_source = "grasp"
                     response = state.grasp_tool_executor.step(obs, state)
                     response["orchestrator_grasp_tool"] = {
                         "active": True,
@@ -680,6 +705,7 @@ class OrchestratorProxy:
                     getattr(state, "place_tool_active", False)
                     and state.place_tool_executor is not None
                 ):
+                    action_source = "place"
                     # ---- place_with_tool: bypass VLA ----
                     response = state.place_tool_executor.step(obs, state)
                     response["orchestrator_place_tool"] = {
@@ -696,6 +722,7 @@ class OrchestratorProxy:
                         f"{response.get('actions', 'N/A')}"
                     )
                 elif getattr(state, "tool_chain_active", False):
+                    action_source = "hold"
                     # ---- tool_chain: serve a hold-position chunk ----
                     # The strategy synchronously called the VLM (or
                     # finished a tool) inside process(); now that
@@ -724,6 +751,7 @@ class OrchestratorProxy:
                         "[TOOL_CHAIN] hold chunk served"
                     )
                 else:
+                    action_source = "vla"
                     # ---- Normal path: forward to VLA server via backend ----
                     # Backend may run sync I/O internally (it uses
                     # asyncio.to_thread for ZMQ / sync WS) so the event
@@ -809,6 +837,21 @@ class OrchestratorProxy:
                     if not isinstance(response, dict):
                         import numpy as _np
                         response = {"actions": _np.asarray(response)}
+
+                if action_started is not None:
+                    state.log({
+                        "type": "trace_dispatch",
+                        "trace_plan_id": state.trace_plan_id,
+                        "instruction": vla_prompt,
+                        "subgoal_idx": state.current_subgoal_idx if state.subgoals else None,
+                        "action_source": action_source,
+                        "chunk_length": len(response["actions"]),
+                        "elapsed_s": time.monotonic() - action_started,
+                    })
+                    response["orchestrator_trace"] = {
+                        "trace_episode_id": trace_id,
+                        "trace_request_id": state.infer_count,
+                    }
 
                 # Attach orchestrator metadata to response
                 if state.rewritten_instruction is not None:
@@ -967,6 +1010,9 @@ class OrchestratorProxy:
                 # ---- Passive GT metrics (evaluation-only) ----
                 self._record_gt_metrics(obs, state)
 
+                if trace_id is not None:
+                    # A client can execute the returned chunk immediately.
+                    self._drain_log_entries(state)
                 await session.send_action(response)
 
                 # Drain structured log entries from the strategy
@@ -1188,11 +1234,17 @@ class OrchestratorProxy:
 
     def _drain_log_entries(self, state: SessionState):
         """Write any structured log entries the strategy produced."""
-        if not self._log_file or not state.log_entries:
+        trace_log_dir = state.episode_log_dir if state.trace_episode_id is not None else None
+        if not state.log_entries or not (trace_log_dir or self._log_file):
             return
-        for entry in state.log_entries:
-            self._log_file.write(json.dumps(entry) + "\n")
-        self._log_file.flush()
+        lines = [json.dumps(entry) + "\n" for entry in state.log_entries]
+        if trace_log_dir:
+            path = os.path.join(trace_log_dir, "rewrites.jsonl")
+            with open(path, "a", encoding="utf-8") as output:
+                output.writelines(lines)
+        else:
+            self._log_file.writelines(lines)
+            self._log_file.flush()
         state.log_entries.clear()
 
     def _record_gt_metrics(self, obs: dict, state: SessionState) -> None:
