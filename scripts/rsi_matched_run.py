@@ -3,7 +3,7 @@
 from collections import Counter
 
 from rsi_abc_run import ABCampaign
-from rsi_iter_run import STOCK, frozen_write, main
+from rsi_iter_run import STOCK, frozen_write, main, read_json
 
 
 class MatchedCampaign(ABCampaign):
@@ -42,11 +42,13 @@ class MatchedCampaign(ABCampaign):
                 if step == 1 and arm == "A":
                     shared_first = previous[arm]
                 success[arm].append(outcome["success"])
-        frozen_write(self.batch / "case_results" / f"{case['case_id']}.json", {
-            "case_id": case["case_id"], "cohort": case["cohort"], "gpu": gpu, "success_by_round": success,
+        receipt = self.batch / "case_results" / f"{case['case_id']}.json"
+        receipt_gpu = read_json(receipt)["gpu"] if receipt.is_file() else gpu
+        frozen_write(receipt, {
+            "case_id": case["case_id"], "cohort": case["cohort"], "gpu": receipt_gpu, "success_by_round": success,
         })
         print(f"{case['case_id']}: five scored rounds per arm {success}", flush=True)
 
 
 if __name__ == "__main__":
-    main(MatchedCampaign, expected_retries=4, expected_cases=13)
+    main(MatchedCampaign, expected_retries=4, expected_cases=13, allow_worker_subset=True)

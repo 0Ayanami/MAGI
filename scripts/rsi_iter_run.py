@@ -19,6 +19,7 @@ from rsi_run import (
 
 
 STOCK = {"prompts": {}}
+RESUME_SETUP_FILES = {"scripts/rsi_iter_run.py", "scripts/rsi_launch.py", "scripts/rsi_matched_run.py"}
 
 
 def utc_now():
@@ -214,11 +215,25 @@ class Campaign:
             raise RuntimeError(f"Iterative phase interrupted or incomplete: {failures}")
 
 
-def main(campaign_type=Campaign, *, expected_retries=5, expected_cases=8):
+def operational_resume(freeze, current_commit):
+    original = freeze["commit"]
+    if original == current_commit:
+        return True
+    git = ["git", "-C", str(ROOT)]
+    if subprocess.run([*git, "merge-base", "--is-ancestor", original, current_commit], check=False).returncode:
+        return False
+    changed = subprocess.check_output([*git, "diff", "--name-only", original, current_commit], text=True)
+    return bool(changed) and set(changed.splitlines()) <= RESUME_SETUP_FILES
+
+
+def main(campaign_type=Campaign, *, expected_retries=5, expected_cases=8, allow_worker_subset=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("screen", "iterate"))
     parser.add_argument("batch")
     parser.add_argument("--gpus", type=int, nargs="+", required=True)
+    if allow_worker_subset:
+        parser.add_argument("--worker-gpus", type=int, nargs="+",
+                            help="Resume on the available subset of the registered GPUs")
     parser.add_argument("--runtime", default="data/rsi/runtime")
     parser.add_argument("--checkpoint")
     parser.add_argument("--model", default="qwen3.5-plus-2026-04-20")
@@ -232,7 +247,15 @@ def main(campaign_type=Campaign, *, expected_retries=5, expected_cases=8):
     checkpoint = workspace_path(args.checkpoint or stage / "checkpoints/pi05_libero")
     freeze = read_json(batch / "freeze.json")
     pool = read_json(batch / "pool.json")
-    if (freeze["commit"] != git_head(ROOT) or freeze["pool_sha256"] != digest(batch / "pool.json")
+    worker_gpus = getattr(args, "worker_gpus", None)
+    current_commit = git_head(ROOT)
+    if worker_gpus:
+        if (args.phase != "iterate" or not args.retry or len(worker_gpus) != len(set(worker_gpus))
+                or not set(worker_gpus) <= set(args.gpus) or not operational_resume(freeze, current_commit)):
+            parser.error("A GPU subset requires a registered matched resume with an operational-only source change")
+    elif freeze["commit"] != current_commit:
+        parser.error("Runtime commit does not match frozen registration")
+    if (freeze["pool_sha256"] != digest(batch / "pool.json")
             or freeze["stock_sha256"] != digest(batch / "configs" / "stock.json")
             or freeze["model"] != args.model or freeze["base_url"] != args.base_url
             or (freeze.get("gpus") is not None and freeze["gpus"] != args.gpus)):
@@ -253,6 +276,9 @@ def main(campaign_type=Campaign, *, expected_retries=5, expected_cases=8):
         parser.error("Provide the cloud credential on stdin")
     if len(set(args.gpus)) != len(args.gpus) or any(not 0 <= gpu <= 99 for gpu in args.gpus):
         parser.error("Use distinct physical GPU indices")
+    if worker_gpus:
+        freeze |= {"execution_commit": current_commit, "worker_gpus": worker_gpus}
+        args.gpus = worker_gpus
     fraction = freeze.get("xla_memory_fraction", 0.70)
     min_free = freeze.get("gpu_min_free_mib", 18000)
     ffmpeg = workspace_path(freeze["ffmpeg"]) if "ffmpeg" in freeze else Path("/usr/bin/ffmpeg")
@@ -274,9 +300,14 @@ def main(campaign_type=Campaign, *, expected_retries=5, expected_cases=8):
     signal.signal(signal.SIGTERM, lambda *_: cancel.set())
     signal.signal(signal.SIGHUP, lambda *_: cancel.set())
     with ExitStack() as locks:
+        lock = locks.enter_context((stage / "tmp" / f"batch-{batch.name}.lock").open("a"))
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for gpu in sorted(args.gpus):
             lock = locks.enter_context((stage / "tmp" / f"gpu-{gpu}.lock").open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if worker_gpus:
+            print(f"Operational resume at {current_commit} on GPUs {worker_gpus} "
+                  f"with scientific registration {freeze['commit']}", flush=True)
         campaign = campaign_type(batch, args, freeze, stage, checkpoint, key, cancel)
         if args.phase == "screen":
             campaign.screen()
