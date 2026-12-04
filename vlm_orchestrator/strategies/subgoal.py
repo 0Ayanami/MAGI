@@ -18,6 +18,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from vlm_orchestrator.skills.libero_pick_place import PickPlaceSkill
+
 from .base import OrchestrationStrategy, SessionState, StrategyContext
 from .rsi import RSIPolicy
 from .subgoal_base import (
@@ -131,6 +133,7 @@ class SubgoalConfig:
     vlm_base_url: str | None = None
     vlm_api_key: str | None = None
     rsi_policy: RSIPolicy | None = None
+    skill_manifest: PickPlaceSkill | None = None
 
 
 # ======================================================================
@@ -183,6 +186,7 @@ class SubgoalStrategy(SubgoalBaseStrategy):
         )
         self.config = config
         self.rsi_policy = config.rsi_policy
+        self.skill_manifest = config.skill_manifest
 
     # ------------------------------------------------------------------
     # Hooks: check-mode helpers

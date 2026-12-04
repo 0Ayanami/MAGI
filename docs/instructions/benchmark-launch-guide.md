@@ -237,6 +237,28 @@ Keep the original groups when reporting a rerun. This cohort exercises compatibi
 of the LIBERO `subgoal` path with π0.5. The opt-in RoboLab `tool_chain` registry
 has its own contract and executor tests in `tests/test_tool_registry.py`.
 
+### Explicit LIBERO pick-and-place skill
+
+Add `--skill-manifest examples/libero/skills/pick_place_v1.json` to the proxy
+with `--mode subgoal --env libero`. An explicit match binds the mug and plate,
+starts the existing π0.5 policy with the pick instruction, and bypasses the
+initial cloud decomposition. Fresh Panda jaw and lift observations gate the
+transition to the original placement instruction. The bounded empty-grasp
+retry reissues the pick once. Missing or insufficient evidence returns control
+to the native subgoal monitor. Skill events are written to `rewrites.jsonl`.
+
+Jaw and lift observations provide a local grasp-stage assertion. The evaluator
+determines task success and may finish before the proxy receives another
+observation. Use `--rsi-audit --score-placements --linked-trace` to retain the
+terminal observation and compare actions, end-to-end duration, Qwen calls,
+and tokens against the stock run on the same frozen case.
+
+For subsequent RSI-style evaluation, revise only after an attempt ends and run
+at most five retry rounds. Use matched stock retries from the same initial
+states and budgets to measure success and efficiency gains. Keep the initial
+attempt, all retry outcomes, and the costs of both rollout and revision in the
+report.
+
 ### LIBERO Standard (4 suites, 10 tasks each)
 
 The core benchmarks. 40 unique tasks total (no overlap with LIBERO-90).

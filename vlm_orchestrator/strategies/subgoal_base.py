@@ -44,6 +44,7 @@ from .base import OrchestrationStrategy, SessionState, StrategyContext
 if TYPE_CHECKING:
     from vlm_orchestrator.failure_handlers.base import FailureHandler
     from vlm_orchestrator.hitl import HITLState
+    from vlm_orchestrator.skills.libero_pick_place import PickPlaceSkill
 
 logger = logging.getLogger(__name__)
 _vlm_call_state: ContextVar[SessionState | None] = ContextVar("subgoal_vlm_call_state", default=None)
@@ -437,6 +438,7 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
     ):
         super().__init__(ctx)
         self.initial_strategy = initial_strategy
+        self.skill_manifest: PickPlaceSkill | None = None
         self._client = None
         self._recycle_count = 0
         self._original_subgoals: list[str] = []
@@ -818,7 +820,16 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
 
         call_context = _vlm_call_state.set(state)
         try:
-            if self._is_new_episode(obs, state):
+            if self.skill_manifest is None:
+                new_episode = self._is_new_episode(obs, state)
+            else:
+                new_episode = (
+                    state.skill_episode_id != state.episode_id
+                    or state.infer_count == 0
+                    or prompt not in (state.original_instruction, state.rewritten_instruction)
+                )
+                state.skill_episode_id = state.episode_id
+            if new_episode:
                 obs, state = self._on_new_episode(obs, state, prompt)
             else:
                 obs, state = self._on_step(obs, state)
@@ -831,6 +842,7 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
         self, obs: dict, state: SessionState, prompt: str,
     ) -> tuple[dict, SessionState]:
         state.original_instruction = prompt
+        state.skill_run = None
         state.subgoals = []
         state.current_subgoal_idx = 0
         state.step_at_last_check = state.episode_step
@@ -925,6 +937,22 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
         if self._hitl is not None:
             obs, state = self._hitl_wait_for_subgoals(obs, state, prompt)
             return obs, state
+
+        skill = self.skill_manifest
+        if skill is not None and self._env_mode == "libero" and image is not None:
+            run = skill.bind(prompt, obs, state.episode_step)
+            if run is not None:
+                state.skill_run = run
+                self._apply_new_subgoals(obs, state, [f"pick the {run.target}", prompt])
+                self._original_subgoals = list(state.subgoals)
+                state.log({
+                    "type": "skill_started",
+                    "skill_id": skill.skill_id,
+                    "target": run.target,
+                    "destination": run.destination,
+                    "phase": run.phase,
+                })
+                return self.ctx.set_prompt(obs, state.rewritten_instruction), state
 
         # ---- Autonomous (non-HITL) episode start ----
         # Run initial strategy (rewrite / adaptive) if provided
@@ -1056,6 +1084,9 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
         if still_active:
             return obs, state
 
+        if state.skill_run is not None:
+            return self._run_explicit_skill(obs, state)
+
         # ==============================================================
         # VLM failure handler — unified detection + action selection.
         # Replaces both GT detection and the old VLM subgoal check.
@@ -1179,6 +1210,34 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
     # ------------------------------------------------------------------
     # Handler result execution
     # ------------------------------------------------------------------
+
+    def _run_explicit_skill(self, obs: dict, state: SessionState) -> tuple[dict, SessionState]:
+        skill = self.skill_manifest
+        run = state.skill_run
+        assert skill is not None and run is not None
+        prior_phase = run.phase
+        evidence_obs = obs if self.ctx.get_vlm_image(obs) is not None else {}
+        decision = run.observe(skill, evidence_obs, state.episode_step)
+        if decision is not None:
+            event, evidence = decision
+            if event == "transition":
+                self._advance_subgoal(obs, state)
+                state.flush_actions = True
+            elif event == "retry":
+                self._apply_new_instruction(obs, state, state.subgoals[0])
+            else:
+                state.skill_run = None
+                assert state.original_instruction is not None
+                self._original_subgoals = [state.original_instruction]
+                self._apply_new_subgoals(obs, state, list(self._original_subgoals))
+            state.log({
+                "type": f"skill_{event}",
+                "skill_id": skill.skill_id,
+                "from_phase": prior_phase,
+                "to_phase": run.phase if state.skill_run is not None else "native",
+                **evidence,
+            })
+        return self.ctx.set_prompt(obs, state.rewritten_instruction), state
 
     def _execute_handler_result(
         self,

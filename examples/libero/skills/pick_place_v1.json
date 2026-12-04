@@ -1,0 +1,8 @@
+{
+  "skill_id": "libero_pick_place@1",
+  "targets": ["red mug", "white mug"],
+  "destinations": ["left plate", "right plate"],
+  "grasp_steps": 100,
+  "place_steps": 100,
+  "retry_empty_grasp": true
+}

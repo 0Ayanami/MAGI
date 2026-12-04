@@ -16,6 +16,8 @@ import numpy as np
 from vlm_orchestrator.vlm import VLMBackend
 
 if TYPE_CHECKING:
+    from vlm_orchestrator.skills.libero_pick_place import PickPlaceRun
+
     from .tool_registry import ToolCall
 
 logger = logging.getLogger(__name__)
@@ -61,6 +63,8 @@ class SessionState:
     initial_extra_images: list[np.ndarray] | None = field(
         default=None, repr=False
     )
+    skill_episode_id: int | None = None
+    skill_run: PickPlaceRun | None = field(default=None, repr=False)
 
     # --- Action flush signal (forces eval client to discard cached chunk) ---
     flush_actions: bool = False
