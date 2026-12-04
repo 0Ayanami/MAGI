@@ -44,6 +44,7 @@ from .base import OrchestrationStrategy, SessionState, StrategyContext
 if TYPE_CHECKING:
     from vlm_orchestrator.failure_handlers.base import FailureHandler
     from vlm_orchestrator.hitl import HITLState
+    from vlm_orchestrator.skills.catalog import SkillCatalog
     from vlm_orchestrator.skills.libero_pick_place import PickPlaceSkill
 
 logger = logging.getLogger(__name__)
@@ -439,6 +440,7 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
         super().__init__(ctx)
         self.initial_strategy = initial_strategy
         self.skill_manifest: PickPlaceSkill | None = None
+        self.skill_catalog: SkillCatalog | None = None
         self._client = None
         self._recycle_count = 0
         self._original_subgoals: list[str] = []
@@ -820,7 +822,7 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
 
         call_context = _vlm_call_state.set(state)
         try:
-            if self.skill_manifest is None:
+            if self.skill_manifest is None and self.skill_catalog is None:
                 new_episode = self._is_new_episode(obs, state)
             else:
                 new_episode = (
@@ -843,6 +845,8 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
     ) -> tuple[dict, SessionState]:
         state.original_instruction = prompt
         state.skill_run = None
+        state.active_skill = None
+        state.skill_entry_id = None
         state.subgoals = []
         state.current_subgoal_idx = 0
         state.step_at_last_check = state.episode_step
@@ -939,20 +943,47 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
             return obs, state
 
         skill = self.skill_manifest
-        if skill is not None and self._env_mode == "libero" and image is not None:
+        run = None
+        if self.skill_catalog is not None:
+            catalog = self.skill_catalog
+            selection = catalog.retrieve(
+                prompt, obs, state.episode_step,
+                backend=self._env_mode,
+                image_available=image is not None and image.ndim == 3 and image.shape[2] == 3 and image.size > 0,
+            )
+            entry = selection.entry
+            state.log({
+                "type": "skill_retrieval",
+                "catalog_sha256": catalog.sha256,
+                "min_score": catalog.min_score,
+                "min_margin": catalog.min_margin,
+                "decision": "selected" if entry is not None else "abstained",
+                "reason": selection.reason,
+                "selected_entry_id": entry.id if entry is not None else None,
+                "score": selection.score,
+                "margin": selection.margin,
+                "candidates": selection.candidates,
+            })
+            if entry is not None:
+                skill = entry.skill
+                run = selection.run
+                state.skill_entry_id = entry.id
+        elif skill is not None and self._env_mode == "libero" and image is not None:
             run = skill.bind(prompt, obs, state.episode_step)
-            if run is not None:
-                state.skill_run = run
-                self._apply_new_subgoals(obs, state, [f"pick the {run.target}", prompt])
-                self._original_subgoals = list(state.subgoals)
-                state.log({
-                    "type": "skill_started",
-                    "skill_id": skill.skill_id,
-                    "target": run.target,
-                    "destination": run.destination,
-                    "phase": run.phase,
-                })
-                return self.ctx.set_prompt(obs, state.rewritten_instruction), state
+        if skill is not None and run is not None:
+            state.active_skill = skill
+            state.skill_run = run
+            self._apply_new_subgoals(obs, state, [f"pick the {run.target}", prompt])
+            self._original_subgoals = list(state.subgoals)
+            state.log({
+                "type": "skill_started",
+                "skill_id": skill.skill_id,
+                "target": run.target,
+                "destination": run.destination,
+                "phase": run.phase,
+                **({"entry_id": state.skill_entry_id} if state.skill_entry_id is not None else {}),
+            })
+            return self.ctx.set_prompt(obs, state.rewritten_instruction), state
 
         # ---- Autonomous (non-HITL) episode start ----
         # Run initial strategy (rewrite / adaptive) if provided
@@ -1085,7 +1116,7 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
             return obs, state
 
         if state.skill_run is not None:
-            return self._run_explicit_skill(obs, state)
+            return self._run_active_skill(obs, state)
 
         # ==============================================================
         # VLM failure handler — unified detection + action selection.
@@ -1211,8 +1242,8 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
     # Handler result execution
     # ------------------------------------------------------------------
 
-    def _run_explicit_skill(self, obs: dict, state: SessionState) -> tuple[dict, SessionState]:
-        skill = self.skill_manifest
+    def _run_active_skill(self, obs: dict, state: SessionState) -> tuple[dict, SessionState]:
+        skill = state.active_skill
         run = state.skill_run
         assert skill is not None and run is not None
         prior_phase = run.phase
@@ -1235,8 +1266,12 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
                 "skill_id": skill.skill_id,
                 "from_phase": prior_phase,
                 "to_phase": run.phase if state.skill_run is not None else "native",
+                **({"entry_id": state.skill_entry_id} if state.skill_entry_id is not None else {}),
                 **evidence,
             })
+            if state.skill_run is None:
+                state.active_skill = None
+                state.skill_entry_id = None
         return self.ctx.set_prompt(obs, state.rewritten_instruction), state
 
     def _execute_handler_result(

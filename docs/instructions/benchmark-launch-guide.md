@@ -259,6 +259,25 @@ states and budgets to measure success and efficiency gains. Keep the initial
 attempt, all retry outcomes, and the costs of both rollout and revision in the
 report.
 
+### Skill catalog retrieval
+
+For LIBERO `subgoal` mode, use `--skill-catalog examples/libero/skills/catalog_v1.json`
+to select from approved bindings. Use `--skill-manifest` to select a known skill
+directly. Omit both options for the stock strategy.
+
+The proxy loads the catalog and the referenced manifests at startup. A candidate
+needs an exact approved target and destination pair, the LIBERO backend, a
+current RGB image, and valid Panda state. The deterministic score starts at 80
+for an eligible binding. A single approved target and a single approved destination
+each add 10. The score must reach the configured threshold and, when another
+candidate qualifies, lead by at least the configured margin. The native strategy
+handles ties, insufficient evidence and out-of-scope tasks.
+
+`skill_retrieval` in `rewrites.jsonl` records candidate eligibility, scores,
+catalog and manifest hashes, and the selection or abstention reason. The selected
+entry ID accompanies skill execution and fallback events. Each episode uses the
+manifest selected at startup.
+
 ### LIBERO Standard (4 suites, 10 tasks each)
 
 The core benchmarks. 40 unique tasks total (no overlap with LIBERO-90).

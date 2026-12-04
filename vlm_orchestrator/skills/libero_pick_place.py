@@ -20,6 +20,11 @@ _OPEN_WIDTH_M = 0.074
 _WIDTH_CHANGE_MAX_M = 0.005
 
 
+def parse_pick_place_instruction(prompt: str) -> tuple[str, str] | None:
+    match = _INSTRUCTION.fullmatch(prompt.strip().casefold().removesuffix("."))
+    return (match[1], match[2]) if match is not None else None
+
+
 @dataclass(frozen=True)
 class PickPlaceSkill:
     targets: tuple[str, ...]
@@ -32,7 +37,10 @@ class PickPlaceSkill:
 
     @classmethod
     def load(cls, path: str | Path) -> PickPlaceSkill:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return cls.from_manifest(json.loads(Path(path).read_bytes()))
+
+    @classmethod
+    def from_manifest(cls, data: object) -> PickPlaceSkill:
         fields = {"skill_id", "targets", "destinations", "grasp_steps", "place_steps", "retry_empty_grasp"}
         if not isinstance(data, dict) or set(data) != fields or data["skill_id"] != cls.skill_id:
             raise ValueError(f"Expected a {cls.skill_id} manifest")
@@ -54,10 +62,10 @@ class PickPlaceSkill:
         )
 
     def bind(self, prompt: str, obs: dict, sim_step: int) -> PickPlaceRun | None:
-        match = _INSTRUCTION.fullmatch(prompt.strip().casefold().removesuffix("."))
-        if match is None:
+        binding = parse_pick_place_instruction(prompt)
+        if binding is None:
             return None
-        target, destination = match.groups()
+        target, destination = binding
         if target not in self.targets or destination not in self.destinations:
             return None
         observed = read_gripper(obs)

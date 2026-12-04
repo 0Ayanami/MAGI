@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "min_score": 90,
+  "min_margin": 10,
+  "entries": [
+    {
+      "id": "white-mug-left-plate",
+      "manifest": "pick_place_v1.json",
+      "bindings": [{"target": "white mug", "destination": "left plate"}]
+    },
+    {
+      "id": "red-mug-left-plate",
+      "manifest": "pick_place_v1.json",
+      "bindings": [{"target": "red mug", "destination": "left plate"}]
+    }
+  ]
+}

@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from vlm_orchestrator.skills.catalog import SkillCatalog
 from vlm_orchestrator.skills.libero_pick_place import PickPlaceSkill
 
 from .base import OrchestrationStrategy, SessionState, StrategyContext
@@ -134,6 +135,7 @@ class SubgoalConfig:
     vlm_api_key: str | None = None
     rsi_policy: RSIPolicy | None = None
     skill_manifest: PickPlaceSkill | None = None
+    skill_catalog: SkillCatalog | None = None
 
 
 # ======================================================================
@@ -167,6 +169,8 @@ class SubgoalStrategy(SubgoalBaseStrategy):
         motion_planner: str = "linear",
         stack_mode_enabled: bool = False,
     ):
+        if config.skill_manifest is not None and config.skill_catalog is not None:
+            raise ValueError("Choose an explicit skill manifest or a skill catalog")
         super().__init__(
             ctx,
             initial_strategy=initial_strategy,
@@ -187,6 +191,7 @@ class SubgoalStrategy(SubgoalBaseStrategy):
         self.config = config
         self.rsi_policy = config.rsi_policy
         self.skill_manifest = config.skill_manifest
+        self.skill_catalog = config.skill_catalog
 
     # ------------------------------------------------------------------
     # Hooks: check-mode helpers

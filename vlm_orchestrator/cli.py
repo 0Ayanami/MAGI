@@ -563,7 +563,9 @@ def main():
         help="Directory to log rewrites as JSONL (default: no logging)",
     )
     parser.add_argument("--rsi-policy", help="Frozen RSI policy JSON for the LIBERO subgoal experiment")
-    parser.add_argument("--skill-manifest", help="Explicit pick-and-place skill for LIBERO subgoal mode")
+    skill_options = parser.add_mutually_exclusive_group()
+    skill_options.add_argument("--skill-manifest", help="Explicit pick-and-place skill for LIBERO subgoal mode")
+    skill_options.add_argument("--skill-catalog", help="Optional skill retrieval catalog for LIBERO subgoal mode")
     parser.add_argument(
         "--robolab-output-dir",
         default=os.path.expanduser("~/robolab/output"),
@@ -618,8 +620,9 @@ def main():
     )
 
     args = parser.parse_args()
-    if args.skill_manifest and (args.mode != "subgoal" or args.env != "libero"):
-        parser.error("--skill-manifest requires --mode subgoal --env libero")
+    if (args.skill_manifest or args.skill_catalog) and (args.mode != "subgoal" or args.env != "libero"):
+        option = "--skill-manifest" if args.skill_manifest else "--skill-catalog"
+        parser.error(f"{option} requires --mode subgoal --env libero")
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -1085,6 +1088,7 @@ def _build_strategy(args):
         )
 
     if args.mode == "subgoal":
+        from vlm_orchestrator.skills.catalog import SkillCatalog
         from vlm_orchestrator.skills.libero_pick_place import PickPlaceSkill
         from vlm_orchestrator.strategies.subgoal import (
             SubgoalConfig,
@@ -1102,6 +1106,7 @@ def _build_strategy(args):
             vlm_api_key=args.vlm_api_key,
             rsi_policy=RSIPolicy.load(args.rsi_policy) if getattr(args, "rsi_policy", None) else None,
             skill_manifest=PickPlaceSkill.load(args.skill_manifest) if getattr(args, "skill_manifest", None) else None,
+            skill_catalog=SkillCatalog.load(args.skill_catalog) if getattr(args, "skill_catalog", None) else None,
         )
 
         initial_strategy = _build_initial_strategy(args, ctx)
