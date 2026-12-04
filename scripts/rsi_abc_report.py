@@ -6,6 +6,7 @@ import argparse
 import json
 from collections import Counter, defaultdict
 from pathlib import Path
+from statistics import median
 
 from rsi_batch import (
     METRICS,
@@ -128,6 +129,9 @@ def read_calls(batch: Path, cases: dict, limit: int) -> list[dict]:
             raise ValueError(f"{path}: improver request digest differs from the receipt")
         answer = path.with_name("reason.json" if diagnosis else "proposal.json")
         parsed = read_json(answer) if answer.is_file() else {}
+        input_record = read_json(path.with_name("input_manifest.json"))
+        evidence = input_record["evidence"]
+        trace = evidence.get("full_trace", evidence)
         deployment_path = path.with_name("deployment.json")
         deployment = None
         if deployment_path.is_file():
@@ -144,6 +148,12 @@ def read_calls(batch: Path, cases: dict, limit: int) -> list[dict]:
             "kind": "diagnosis" if diagnosis else "candidate",
             "decision": parsed.get("decision"), "target": (parsed.get("patch") or {}).get("target"),
             "deployment": deployment,
+            "evidence_kind": "full_trace" if diagnosis else evidence.get("kind"),
+            "request_bytes": input_record["request_bytes"],
+            "source_observations": trace.get("source_observation_count", trace.get("observation_count")),
+            "retained_observations": trace.get("observation_count"),
+            "evidence_frames": trace.get("frame_count", sum(v["frames"] for v in trace.get("videos", []))) or None,
+            "evidence_text_bytes": trace.get("text_bytes"),
             "call_file": path.relative_to(batch).as_posix(),
             "parsed_file": answer.relative_to(batch).as_posix() if answer.is_file() else None,
         })
@@ -212,12 +222,15 @@ def render_report(batch: Path, pool: dict, attempts: list[dict], episodes: list[
     observed_screens = {row["case_id"]: row["success"] for row in episodes if row["phase"] == "screen"}
     pairs = summary["paired_outcomes"]
     done = len(tasks) == pool["eligible_count"] and pairs.get("incomplete", 0) == 0
+    freeze_path = batch / "freeze.json"
+    crop = freeze_path.is_file() and read_json(freeze_path).get("c_evidence") == "event_crop_v1"
+    c_input = "按冻结规则裁剪后的真实观测和决策" if crop else "真实可观测轨迹"
     lines = [
         "# VoLoAgent 八任务 A/B/C 配对实验",
         "",
         (
             f"批次 `{batch.name}` 使用新跑的原版 A 作为共享第 1 轮。"
-            "B 的改进器只读取失败原因文本，C 的改进器读取真实可观测轨迹。"
+            f"B 的改进器只读取失败原因文本，C 的改进器读取{c_input}。"
             "B/C 各最多跑第 2 至第 5 轮，环境首次判定成功即停止该臂。"
         ),
         "",
@@ -272,7 +285,7 @@ def render_report(batch: Path, pool: dict, attempts: list[dict], episodes: list[
         groups = [[row for row in selected if row["arm"] == arm] for arm in ("A", "B", "C")]
         if title == "独立评分回合":
             cells = [str(len(group)) for group in groups]
-            explanation = f"筛选共 {summary['screen_scored']} 个有效回合，依报名单顺序纳入有效失败"
+            explanation = f"首轮共 {summary['screen_scored']} 个有效回合，按登记顺序纳入有效失败"
         elif title == "基础设施中断":
             cells = [str(len(group)) for group in groups]
             explanation = "中断及其重跑保留单独记录"
@@ -298,10 +311,22 @@ def render_report(batch: Path, pool: dict, attempts: list[dict], episodes: list[
     if any(retained.values()):
         lines.append(f"| 候选未通过校验，沿用原有配置 | — | {retained['B']} | {retained['C']}"
                      " | 保留原始回复和部署记录，环境回合仍独立计分 |")
+    if calls:
+        accepted = [sum(row["arm"] == arm and row["decision"] == "modify" for row in calls) for arm in "BC"]
+        lines.append(f"| 校验通过的修改提案 | — | {accepted[0]} | {accepted[1]} | 按提案计数 |")
+    cropped = [row for row in calls if row["evidence_kind"] == "event_crop_v1"]
+    if cropped:
+        pairs = median(row["retained_observations"] for row in cropped)
+        full = median(row["source_observations"] for row in cropped)
+        accounted = [row["input_tokens"] for row in cropped if row.get("input_tokens") is not None]
+        tokens = f"输入中位 {median(accounted):,.0f} token" if accounted else "云端用量待收集"
+        lines.append(f"| C 证据裁剪 | — | — | 中位保留 {pairs:g}/{full:g} 个双视角时点 | {tokens} |")
     links = [
         ("实验协议", "protocol.md"), ("任务登记", "pool.json"), ("冻结运行配置", "freeze.json"),
         ("纳入记录", "admission.json"), ("无效候选处理记录", "amendment.md"),
         ("逐轮结果", "episodes.csv"), ("API 用量", "proposals.csv"),
+        ("操作阶段及开销", "progress.md"), ("阶段指标 CSV", "progress_episodes.csv"),
+        ("裁剪离线核验", "preflight/crop_audit.json"),
         ("原始日志索引", "raw_log_index.json"), ("复现命令", "reproduce.md"),
         ("三端 Git 核验", "git_commits.json"),
     ]
@@ -345,6 +370,7 @@ def summarize(batch: Path) -> dict:
     write_csv(batch / "proposals.csv", (
         "case_id", "arm", "round", "kind", "status", "decision", "target", "deployment", "requested_model",
         "response_model", "request_count", "input_tokens", "output_tokens", "total_tokens", "wall_seconds",
+        "evidence_kind", "request_bytes", "source_observations", "retained_observations", "evidence_frames", "evidence_text_bytes",
         "call_file", "parsed_file",
     ), calls)
     cost_fields = tuple(field for metric in METRICS for field in (metric, f"{metric}_observed"))

@@ -14,10 +14,49 @@ class ABCampaign(Campaign):
                 "screen_eval_metadata": path.relative_to(self.batch).as_posix(),
                 "screen_eval_sha256": digest(path)}
 
-    def retry_case(self, selected, gpu):
+    def branch_policy(self, case, arm, step, predecessor, policy, history, *, allow_success=False):
         from rsi_abc_propose import propose_abc
         from rsi_iter_propose import updated_policy
 
+        previous_file, previous_result = predecessor
+        passed = previous_result["success"]
+        if type(passed) is not bool or (passed and not allow_success):
+            raise ValueError("Branch evolution requires a scored predecessor with an allowed outcome")
+        folder = self.batch / "proposals" / case["case_id"] / arm / f"r{step:02d}"
+        frozen_write(folder / "lineage.json", {
+            "arm": arm, "round": step,
+            "predecessor": previous_file.relative_to(self.batch).as_posix(),
+            "predecessor_sha256": digest(previous_file),
+        })
+        submission = propose_abc(
+            arm, folder, previous_file.parent, task=previous_result["task_description"],
+            current_policy=policy, patch_history=history,
+            model=self.freeze["model"], endpoint=self.freeze["base_url"], key=self.key,
+            ffmpeg=self.freeze["ffmpeg"], failed=not passed,
+            c_evidence=self.freeze.get("c_evidence", "full_trace"),
+        )
+        proposal = submission["proposal"]
+        usage = submission.get("usage") or {}
+        if submission["status"] == "complete":
+            policy = updated_policy(policy, proposal)
+        elif (submission["status"] == "invalid_response" and usage.get("http_status") == 200
+              and usage.get("response_model") == self.freeze["model"]
+              and self.freeze.get("invalid_candidate_action") == "retain_policy"):
+            frozen_write(folder / "deployment.json", {
+                "status": "invalid_candidate_retained_policy",
+                "request_sha256": usage["request_sha256"],
+                "response_sha256": usage["response_sha256"],
+            })
+        elif self.freeze.get("unavailable_candidate_action") == "retain_policy":
+            frozen_write(folder / "candidate_unavailable.json", {"status": submission["status"]})
+        else:
+            return None, policy, submission["status"]
+        history.append({"iteration": step, "patch": proposal["patch"] if proposal else None})
+        path = self.batch / "policies" / case["case_id"] / arm / f"r{step:02d}.json"
+        frozen_write(path, policy)
+        return path, policy, None
+
+    def retry_case(self, selected, gpu):
         case = {key: value for key, value in selected.items() if key not in {
             "gpu", "screen_trial", "success", "screen_eval_metadata", "screen_eval_sha256",
         }}
@@ -34,40 +73,11 @@ class ABCampaign(Campaign):
                     continue
                 if self.cancel.is_set():
                     raise RuntimeError("Experiment interrupted")
-                previous_file, previous_result = previous[arm]
-                if previous_result["success"] is not False:
-                    raise ValueError("Branch evolution requires a scored failed predecessor")
-                folder = self.batch / "proposals" / case["case_id"] / arm / f"r{step:02d}"
-                run_info = {
-                    "arm": arm, "round": step,
-                    "predecessor": previous_file.relative_to(self.batch).as_posix(),
-                    "predecessor_sha256": digest(previous_file),
-                }
-                frozen_write(folder / "lineage.json", run_info)
-                submission = propose_abc(
-                    arm, folder, previous_file.parent, task=previous_result["task_description"],
-                    current_policy=policies[arm], patch_history=history[arm],
-                    model=self.freeze["model"], endpoint=self.freeze["base_url"], key=self.key,
-                    ffmpeg=self.freeze["ffmpeg"], failed=True,
-                )
-                proposal = submission["proposal"]
-                usage = submission.get("usage") or {}
-                if (submission["status"] == "invalid_response" and usage.get("http_status") == 200
-                        and usage.get("response_model") == self.freeze["model"]
-                        and self.freeze.get("invalid_candidate_action") == "retain_policy"):
-                    frozen_write(folder / "deployment.json", {
-                        "status": "invalid_candidate_retained_policy",
-                        "request_sha256": usage["request_sha256"],
-                        "response_sha256": usage["response_sha256"],
-                    })
-                elif submission["status"] != "complete":
-                    failed_calls[arm] = f"round {step}: {submission['status']}"
+                path, policies[arm], error = self.branch_policy(
+                    case, arm, step, previous[arm], policies[arm], history[arm])
+                if error:
+                    failed_calls[arm] = f"round {step}: {error}"
                     continue
-                else:
-                    policies[arm] = updated_policy(policies[arm], proposal)
-                history[arm].append({"iteration": step, "patch": proposal["patch"] if proposal else None})
-                path = self.batch / "policies" / case["case_id"] / arm / f"r{step:02d}.json"
-                frozen_write(path, policies[arm])
                 _, ep_path, result = self.run_trial(case, gpu, step, arm, path, require_controls=True)
                 if result["initial_state_sha256"] != case["initial_state_sha256"]:
                     raise ValueError(f"{case['case_id']} {arm} round {step} used a different initial state")

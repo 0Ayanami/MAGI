@@ -214,7 +214,7 @@ class Campaign:
             raise RuntimeError(f"Iterative phase interrupted or incomplete: {failures}")
 
 
-def main(campaign_type=Campaign, *, expected_retries=5):
+def main(campaign_type=Campaign, *, expected_retries=5, expected_cases=8):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("screen", "iterate"))
     parser.add_argument("batch")
@@ -238,7 +238,7 @@ def main(campaign_type=Campaign, *, expected_retries=5):
             or (freeze.get("gpus") is not None and freeze["gpus"] != args.gpus)):
         parser.error("Runtime does not match frozen registration")
     cases = pool["cases"]
-    if (pool["eligible_count"] != 8 or pool["max_retries"] != expected_retries
+    if (pool["eligible_count"] != expected_cases or pool["max_retries"] != expected_retries
             or len(cases) < pool["eligible_count"]
             or len({case["case_id"] for case in cases}) != len(cases)
             or len({case["task_filter"] for case in cases}) != len(cases)

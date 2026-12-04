@@ -9,7 +9,7 @@ import subprocess
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("red", "cross", "screen", "iterate", "abc-screen", "abc-iterate"))
+    parser.add_argument("phase", choices=("red", "cross", "screen", "iterate", "abc-screen", "abc-iterate", "abc-matched"))
     parser.add_argument("batch")
     parser.add_argument("--host", required=True)
     parser.add_argument("--project", required=True)
@@ -28,7 +28,7 @@ def main() -> None:
     key = match[1].strip().strip("\"'") if match else ""
     if not key or any(char.isspace() for char in key):
         parser.error("Missing or invalid DASHSCOPE_API_KEY in workspace .env")
-    phase = args.phase.removeprefix("abc-")
+    phase = "iterate" if args.phase == "abc-matched" else args.phase.removeprefix("abc-")
     iterative = phase in ("screen", "iterate")
     if (not re.fullmatch(r"[A-Za-z0-9_-]+", args.batch)
             or any(gpu < 0 for gpu in (args.gpus or [args.gpu]))):
@@ -37,7 +37,8 @@ def main() -> None:
         parser.error("Use --gpus for iterative campaigns and --gpu for single-round batches")
     if iterative:
         interpreter = f"{args.runtime.rstrip('/')}/libero-env/bin/python"
-        script = "scripts/rsi_abc_run.py" if args.phase.startswith("abc-") else "scripts/rsi_iter_run.py"
+        script = {"abc-matched": "scripts/rsi_matched_run.py", "abc-screen": "scripts/rsi_abc_run.py",
+                  "abc-iterate": "scripts/rsi_abc_run.py"}.get(args.phase, "scripts/rsi_iter_run.py")
         options = [interpreter, "-B", script, phase, args.batch,
                    "--gpus", *map(str, args.gpus)]
     else:

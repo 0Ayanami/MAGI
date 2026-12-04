@@ -28,6 +28,7 @@ TRACE_FIELDS = OBSERVABLE_FIELDS | {
     "cloud_response": ("model", "served_model", "input_tokens", "output_tokens", "tokens"),
 }
 REASON_PROMPT = f"""Diagnose why the recorded robot episode failed. The only inputs are its task instruction, final failure and raw observable trajectory. Consider the complete primary and wrist videos, the actual action stream, and the decision logs. Identify the strongest plausible proximate cause from these observations. Treat cloud decisions as hypotheses and say when evidence is uncertain. Write a concise standalone textual reason at most {MAX_REASON_CHARS} characters, with no image, transcript, event table, task ID, patch, or recommendations for the next attempt. Output only JSON with one key: {{"reason":"..."}}."""
+SUCCESS_REASON_PROMPT = f"""The recorded episode completed its task. Review the supplied observable trajectory for one concrete, avoidable inefficiency, such as repeated instructions, idle handling or unnecessary retries. Preserve effective behavior and say when you find no supported improvement. Treat cloud judgments as hypotheses. Write a concise standalone textual diagnosis at most {MAX_REASON_CHARS} characters, with no image, transcript, event table, task ID, patch, or recommendations. Output only JSON with one key: {{"reason":"..."}}."""
 
 IMPROVEMENT_PROMPT = f"""依据你收到的材料，找出一个可由编排层修复的问题，提出一项最小、可执行、跨回合保留的修改。说明证据、触发条件、预计改变的实际指令或决策，以及可能受影响的正常行为。证据不足时可以返回不修改。
 
@@ -290,13 +291,16 @@ def submit_abc(directory, *, key):
 
 
 def propose_abc(arm, destination, episode_dir, *, task, current_policy, patch_history,
-                model=MODEL, endpoint=None, key, ffmpeg="/usr/bin/ffmpeg", failed=True):
+                model=MODEL, endpoint=None, key, ffmpeg="/usr/bin/ffmpeg", failed=True,
+                c_evidence="full_trace"):
     """Run the selected isolated improver and retain distinct diagnostic costs."""
-    if arm not in {"B", "C"} or failed is not True or not isinstance(task, str) or not task.strip():
-        raise ValueError("An independently failed episode and an arm B or C are required")
+    if arm not in {"B", "C"} or type(failed) is not bool or not isinstance(task, str) or not task.strip():
+        raise ValueError("An independent episode outcome and an arm B or C are required")
+    if c_evidence not in {"full_trace", "event_crop_v1"}:
+        raise ValueError(f"Unsupported C evidence format: {c_evidence!r}")
     directory = workspace_path(destination)
     endpoint = endpoint_url(None, endpoint)
-    outcome = {"task_instruction": task, "episode_outcome": "failed"}
+    outcome = {"task_instruction": task, "episode_outcome": "failed" if failed else "succeeded"}
     policy = {"prompts": policy_values(current_policy)}
     history = visible_history(patch_history)
     sources = json_bytes(snapshot_sources())
@@ -308,7 +312,7 @@ def propose_abc(arm, destination, episode_dir, *, task, current_policy, patch_hi
     if arm == "B":
         diagnosis_dir = directory / "diagnosis"
         trace_parts, trace_manifest = full_trace(diagnosis_dir, episode_dir, ffmpeg=ffmpeg)
-        freeze_request(diagnosis_dir, kind="diagnosis", system=REASON_PROMPT,
+        freeze_request(diagnosis_dir, kind="diagnosis", system=REASON_PROMPT if failed else SUCCESS_REASON_PROMPT,
                        parts=[{"type": "text", "text": json_text(outcome)}, *trace_parts],
                        model=model, endpoint=endpoint, max_tokens=550, evidence={"full_trace": trace_manifest})
         diagnosis = submit_abc(diagnosis_dir, key=key)
@@ -317,11 +321,20 @@ def propose_abc(arm, destination, episode_dir, *, task, current_policy, patch_hi
                     "usage": None, "diagnosis_usage": diagnosis["usage"]}
         evidence_parts = [{"type": "text", "text": json_text(diagnosis["output"])}]
         evidence = {"kind": "reason_only", "reason_sha256": file_digest(diagnosis_dir / "reason.json")}
+    elif c_evidence == "event_crop_v1":
+        from rsi_abc_crop import cropped_trace
+
+        evidence_parts, trace_manifest = cropped_trace(directory, episode_dir, ffmpeg=ffmpeg)
+        evidence = {"kind": c_evidence, **trace_manifest}
     else:
         evidence_parts, trace_manifest = full_trace(directory, episode_dir, ffmpeg=ffmpeg)
         evidence = {"kind": "full_trace", **trace_manifest}
     evidence.update({"source_commit": BASELINE, "source_sha256": digest(sources)})
-    freeze_request(directory, kind="proposal", system=IMPROVEMENT_PROMPT, parts=[*common, *evidence_parts],
+    system = IMPROVEMENT_PROMPT if failed else IMPROVEMENT_PROMPT + (
+        "\n\nThe previous episode succeeded. Consider one observable inefficiency only if it can be "
+        "addressed while preserving the successful task behavior. Use no_change when benefit is unsupported."
+    )
+    freeze_request(directory, kind="proposal", system=system, parts=[*common, *evidence_parts],
                    model=model, endpoint=endpoint, max_tokens=1600, evidence=evidence)
     submission = submit_abc(directory, key=key)
     return {"status": submission["status"], "proposal": submission["output"], "usage": submission["usage"],
