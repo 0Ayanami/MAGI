@@ -393,6 +393,11 @@ def main():
 
     # ─── tool_chain mode (--mode tool_chain) ───
     parser.add_argument(
+        "--tool-registry",
+        action="store_true",
+        help="Validate native grasp and place contracts in RoboLab tool_chain mode.",
+    )
+    parser.add_argument(
         "--tool-chain-max-tools-per-subgoal",
         type=int,
         default=5,
@@ -734,6 +739,8 @@ def main():
     # detector / recovery-mode pipeline is irrelevant.  Reject those
     # flags explicitly so the user is not surprised by them being silently
     # ignored.
+    if args.tool_registry and (args.mode != "tool_chain" or args.env != "robolab"):
+        parser.error("--tool-registry requires --mode tool_chain --env robolab")
     if args.mode == "tool_chain":
         if args.failure_monitor is not None:
             parser.error(
@@ -1056,6 +1063,7 @@ def _build_strategy(args):
             max_tools_per_episode=getattr(
                 args, "tool_chain_max_tools_per_episode", 30,
             ),
+            tool_registry=getattr(args, "tool_registry", False),
         )
         initial_strategy = _build_initial_strategy(args, ctx)
         return ToolChainStrategy(

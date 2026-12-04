@@ -9,10 +9,14 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from vlm_orchestrator.vlm import VLMBackend
+
+if TYPE_CHECKING:
+    from .tool_registry import ToolCall
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +129,7 @@ class SessionState:
     # Currently-running (or just-activated) tool — for log breadcrumbs.
     tool_chain_pending_tool: str | None = None
     tool_chain_pending_args: dict | None = field(default=None, repr=False)
+    tool_registry_call: ToolCall | None = field(default=None, repr=False)
 
     # --- Trajectory collector for fine-tuning data generation ---
     trajectory_collector: object | None = field(default=None, repr=False)

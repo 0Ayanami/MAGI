@@ -24,6 +24,7 @@ from typing import Any, Literal
 
 from .base import OrchestrationStrategy, SessionState, StrategyContext
 from .subgoal import SubgoalConfig, SubgoalStrategy
+from .tool_registry import TOOL_REGISTRY, ToolCall, ToolContractError
 
 # === merged from tool_chain_prompts.py ============================
 
@@ -367,7 +368,7 @@ def build_tool_chain_user_content(
 # Response parsing
 # ----------------------------------------------------------------------
 
-def parse_tool_chain_response(raw: str) -> ToolChainDecision:
+def parse_tool_chain_response(raw: str, *, validate_tool_args: bool = True) -> ToolChainDecision:
     """Parse a VLM response into a :class:`ToolChainDecision`.
 
     Raises:
@@ -414,14 +415,14 @@ def parse_tool_chain_response(raw: str) -> ToolChainDecision:
     )
 
     # Tool-arg validation: required fields per tool.
-    if decision.tool == "grasp":
+    if validate_tool_args and decision.tool == "grasp":
         target = decision.args.get("target")
         if not isinstance(target, str) or not target.strip():
             raise ValueError(
                 f"grasp tool requires `args.target` (non-empty string); "
                 f"got {target!r}"
             )
-    elif decision.tool == "place":
+    elif validate_tool_args and decision.tool == "place":
         destination = decision.args.get("destination")
         if not isinstance(destination, str) or not destination.strip():
             raise ValueError(
@@ -482,6 +483,8 @@ class ToolChainConfig:
 
     max_tools_per_episode: int = 30
     """Hard cap on tool calls before forcing abort (bound runtime cost)."""
+
+    tool_registry: bool = False
 
 
 # ----------------------------------------------------------------------
@@ -582,6 +585,7 @@ class ToolChainStrategy(SubgoalStrategy):
         state.tool_chain_last_reason = None
         state.tool_chain_pending_tool = None
         state.tool_chain_pending_args = None
+        state.tool_registry_call = None
         return obs, state
 
     # ------------------------------------------------------------------
@@ -594,7 +598,10 @@ class ToolChainStrategy(SubgoalStrategy):
         # 1. Snapshot last-tool result before lifecycle ticks reset the
         # executors, then tick.  The ticks log their own DONE/FAILED
         # events; we just need the result for the next VLM call.
-        self._snapshot_active_tool_result(state)
+        if self._tc_config.tool_registry:
+            self._finish_registered_tool(state)
+        else:
+            self._snapshot_active_tool_result(state)
 
         obs, state, still_active = self._tick_grasp_lifecycle(obs, state)
         if still_active:
@@ -713,28 +720,31 @@ class ToolChainStrategy(SubgoalStrategy):
             state.tool_chain_last_reason = None
             return obs, state
 
-        if decision.tool == "grasp":
-            # Optional per-grasp stack intent (only honoured under stack-mode).
-            # Default True preserves top-down filtering; the VLM sets False when
-            # the object will be dropped from above (grasp angle irrelevant).
-            g_stack_arg = decision.args.get("stack")
-            g_stack = bool(g_stack_arg) if isinstance(g_stack_arg, bool) else True
-            if self._stack_force is not None:
-                g_stack = self._stack_force  # A/B override
-            self._activate_grasp_for_tool_chain(
-                obs, state, decision.args.get("target", ""), stack=g_stack,
-            )
-        elif decision.tool == "place":
-            self._activate_place_for_tool_chain(obs, state, decision.args)
-        # (validation in parse_tool_chain_response prevents other values)
+        if self._tc_config.tool_registry:
+            self._start_registered_tool(obs, state, decision)
+        else:
+            self._start_native_tool(obs, state, decision.tool, decision.args)
 
-        # Increment counters whether or not the tool actually started —
-        # a failed start is still a budget hit so we don't loop forever.
+        # Count attempted starts, including rejected calls.
         state.tool_chain_subgoal_calls += 1
         state.tool_chain_tool_calls += 1
         state.tool_chain_pending_tool = decision.tool
         state.tool_chain_pending_args = decision.args
         return obs, state
+
+    def _start_native_tool(self, obs, state, tool: ToolName, args: dict) -> str | None:
+        if tool == "grasp":
+            # Optional per-grasp stack intent (only honoured under stack-mode).
+            # Default True preserves top-down filtering; the VLM sets False when
+            # the object will be dropped from above (grasp angle irrelevant).
+            g_stack_arg = args.get("stack")
+            g_stack = bool(g_stack_arg) if isinstance(g_stack_arg, bool) else True
+            if self._stack_force is not None:
+                g_stack = self._stack_force  # A/B override
+            return self._activate_grasp_for_tool_chain(
+                obs, state, args.get("target", ""), stack=g_stack,
+            )
+        return self._activate_place_for_tool_chain(obs, state, args)
 
     # ------------------------------------------------------------------
     # Disable the parent's periodic VLM check and timeout machinery.
@@ -796,7 +806,7 @@ class ToolChainStrategy(SubgoalStrategy):
         )
 
         try:
-            decision = parse_tool_chain_response(raw)
+            decision = parse_tool_chain_response(raw, validate_tool_args=not self._tc_config.tool_registry)
         except ValueError as e:
             logger.warning(
                 f"tool_chain: malformed VLM response ({e}); "
@@ -850,6 +860,87 @@ class ToolChainStrategy(SubgoalStrategy):
     # Tool result snapshot
     # ------------------------------------------------------------------
 
+    def _start_registered_tool(self, obs, state: SessionState, decision: ToolChainDecision) -> None:
+        spec = TOOL_REGISTRY[decision.tool]
+        call = ToolCall(spec, state.tool_chain_tool_calls + 1, decision.args, time.monotonic())
+        state.tool_registry_call = call
+        validation_error = None
+        try:
+            call.args = spec.prepare(
+                decision.args,
+                backend=self._env_mode,
+                active_motion=state.grasp_tool_active or state.place_tool_active,
+            )
+        except ToolContractError as error:
+            validation_error = error
+
+        state.log({
+            "type": "tool_registry_call",
+            "call_id": call.call_id,
+            "tool_id": spec.tool_id,
+            "args": call.args,
+            "validated": validation_error is None,
+        })
+        if validation_error is not None:
+            self._finish_registered_tool(state, validation_error.code, str(validation_error))
+            return
+
+        try:
+            start_error = self._start_native_tool(obs, state, decision.tool, call.args)
+        except Exception as error:
+            logger.exception("tool_chain: %s could not start", spec.tool_id)
+            start_error = f"{type(error).__name__}: {error}"
+        self._finish_registered_tool(
+            state, "START_FAILED" if start_error else None, start_error or "", starting=True,
+        )
+
+    def _finish_registered_tool(
+        self, state: SessionState, error_code: str | None = None, detail: str = "", *,
+        starting: bool = False,
+    ) -> None:
+        call = state.tool_registry_call
+        if call is None:
+            return
+        tool = call.spec.name
+        executor = getattr(state, f"{tool}_tool_executor")
+        active = getattr(state, f"{tool}_tool_active")
+        phase = None
+        native_error = None
+        if error_code is None:
+            phase = executor.phase.value if executor is not None else None
+            if active and phase not in ("done", "failed"):
+                return
+            detail = getattr(executor, "status_message", "") or ""
+            native_error = getattr(executor, "failure_reason", "") or None
+            if phase == "failed":
+                error_code = "START_FAILED" if starting else "EXECUTION_FAILED"
+            elif phase != "done":
+                error_code = "START_FAILED" if starting else "OUTCOME_UNKNOWN"
+                detail = detail or "Native executor stopped without a terminal phase"
+
+        status = "failed" if error_code else "done"
+        state.tool_chain_last_tool = tool
+        state.tool_chain_last_args = call.args
+        state.tool_chain_last_status = status.upper()
+        state.tool_chain_last_reason = f"[{error_code}] {detail}" if error_code else detail
+        state.log({
+            "type": "tool_registry_result",
+            "call_id": call.call_id,
+            "tool_id": call.spec.tool_id,
+            "status": status,
+            "error_code": error_code,
+            "detail": detail,
+            "output": {"phase": phase, "native_error": native_error},
+            "elapsed_s": time.monotonic() - call.started,
+        })
+        state.tool_registry_call = None
+        if starting and executor is not None and not active:
+            try:
+                executor.reset()
+            except Exception:
+                logger.exception("tool_chain: %s reset failed after start", call.spec.tool_id)
+                setattr(state, f"{tool}_tool_executor", None)
+
     def _snapshot_active_tool_result(self, state: SessionState) -> None:
         """Capture an active tool's result before its lifecycle ticker
         resets the executor.  Stores onto ``state.tool_chain_last_*``.
@@ -901,7 +992,7 @@ class ToolChainStrategy(SubgoalStrategy):
 
     def _activate_grasp_for_tool_chain(
         self, obs, state, target: str, stack: bool = True,
-    ) -> None:
+    ) -> str | None:
         """Direct grasp activation for tool_chain mode.
 
         Bypasses ``_activate_grasp_tool``'s grasp-attempt counters and
@@ -939,7 +1030,7 @@ class ToolChainStrategy(SubgoalStrategy):
                 f"tool_chain: grasp_tool start failed for {target!r}: {e}",
                 exc_info=True,
             )
-            return
+            return f"{type(e).__name__}: {e}"
         state.grasp_tool_active = state.grasp_tool_executor.is_active
         state.grasp_tool_phase = state.grasp_tool_executor.phase.value
         state.grasp_tool_target = target
@@ -951,7 +1042,7 @@ class ToolChainStrategy(SubgoalStrategy):
 
     def _activate_place_for_tool_chain(
         self, obs, state, args: dict,
-    ) -> None:
+    ) -> str | None:
         """Direct place activation for tool_chain mode.
 
         Bypasses ``_activate_place_tool_from_hitl``'s recovery-mode
@@ -1013,7 +1104,7 @@ class ToolChainStrategy(SubgoalStrategy):
                 f"{destination!r}: {e}",
                 exc_info=True,
             )
-            return
+            return f"{type(e).__name__}: {e}"
         state.place_tool_active = state.place_tool_executor.is_active
         state.place_tool_phase = state.place_tool_executor.phase.value
         state.place_tool_target = spec.describe()

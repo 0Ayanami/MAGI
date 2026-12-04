@@ -221,6 +221,22 @@ The proxy writes the dispatch before returning the action chunk. A dispatch reco
 controls. Use the evaluator control rows to determine which actions ran. The linked fields
 are opt-in and the existing RSI artifact readers can continue reading their original fields.
 
+### Skill and tool evolution regression cohort
+
+The frozen stock-agent cohort comes from `results/rsi/20261204_rsi_matched01/pool.json`.
+Use its paired LIBERO-90 task filters, initial-state indexes, seeds and checkpoint information.
+
+| Original stock cohort | LIBERO-90 task IDs |
+| --- | --- |
+| 8 failures | 65, 34, 89, 16, 8, 23, 76, 3 |
+| 5 successes | 63, 38, 68, 72, 67 |
+
+Task 63 succeeded on two of five archived stock attempts. The four other historical
+successes succeeded on all five. The eight historical failures failed on all five.
+Keep the original groups when reporting a rerun. This cohort exercises compatibility
+of the LIBERO `subgoal` path with π0.5. The opt-in RoboLab `tool_chain` registry
+has its own contract and executor tests in `tests/test_tool_registry.py`.
+
 ### LIBERO Standard (4 suites, 10 tasks each)
 
 The core benchmarks. 40 unique tasks total (no overlap with LIBERO-90).
