@@ -47,7 +47,7 @@ def make_strategy():
 def tick(strategy, state, step, *, prompt=TASK, z=0.2, finger=0.04, **extra):
     obs = {"prompt": prompt, "observation/image": np.zeros((32, 32, 3), dtype=np.uint8)}
     if finger is not None:
-        obs["observation/state"] = np.array([0.35, 0.05, z, 0, 0, 0, finger, finger])
+        obs["observation/state"] = np.array([0.35, 0.05, z, 0, 0, 0, finger, -finger])
     obs.update(extra)
     state.episode_step = step
     state.flush_actions = False
@@ -72,11 +72,11 @@ def test_skill_switches_prompt_after_distinct_lifted_observations(make_strategy)
     # Use a lower pre-lift view and two distinct lifted contacts. A
     # duplicate simulator step must not serve as the second confirmation.
     assert tick(strategy, state, 15, z=0.18) == GRASP
-    assert tick(strategy, state, 20, z=0.215, finger=0.02) == GRASP
-    assert tick(strategy, state, 20, z=0.215, finger=0.02) == GRASP
+    assert tick(strategy, state, 20, z=0.215, finger=0.0047) == GRASP
+    assert tick(strategy, state, 20, z=0.215, finger=0.0047) == GRASP
     assert event_count(state, "skill_transition") == 0
     assert not state.flush_actions
-    assert tick(strategy, state, 25, z=0.215, finger=0.02) == TASK
+    assert tick(strategy, state, 25, z=0.215, finger=0.0047) == TASK
     assert state.skill_run.phase == "place"
     assert event_count(state, "skill_transition") == 1
     assert state.flush_actions

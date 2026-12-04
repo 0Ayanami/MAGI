@@ -74,7 +74,8 @@ def read_gripper(obs: dict) -> tuple[float, float] | None:
         return None
     if state.shape != (8,) or not np.isfinite(state).all():
         return None
-    width = float(state[6] + state[7])
+    # The Panda fingers slide on opposite axes in the LIBERO wire state.
+    width = float(state[6] - state[7])
     if not -0.005 <= width <= 0.09:
         return None
     return float(state[2]), max(0.0, width)
