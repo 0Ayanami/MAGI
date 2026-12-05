@@ -26,7 +26,7 @@ def _json_lines(raw: bytes) -> list[dict]:
 
 
 def _executed_controls(
-    trace_id: str, controls: list[dict], events: list[dict], frames: list[dict], expected_actions: int,
+    trace_id: str, controls: list[dict], events: list[dict], frames: list[dict], expected_actions: int, action_dim: int,
 ) -> tuple[list[dict], dict[int, dict]]:
     plans: dict[int, tuple[int, int]] = {}
     dispatches: dict[int, dict] = {}
@@ -90,7 +90,7 @@ def _executed_controls(
             or type(offset) is not int or offset != offsets.get(request, 0)
             or offset >= dispatch["chunk_length"] or step != dispatch["sim_step"] + offset
             or row["sim_step"] != step
-            or not isinstance(action, list) or len(action) != 7
+            or not isinstance(action, list) or len(action) != action_dim
             or any(type(value) not in (int, float) or not math.isfinite(value) for value in action)
             or ("observation_wall_time_s" in row and
                 row["observation_wall_time_s"] != post_frame.get("observation_wall_time_s"))
@@ -136,17 +136,21 @@ def _physical_landmarks(metadata: dict, first: int, last: int) -> tuple[int, int
     return contact, placed
 
 
-def read_linked_episode(directory: Path) -> tuple[dict, dict, list[dict], set[int]]:
+def read_linked_episode(
+    directory: Path, *, supported_action_dims: tuple[int, ...] = (7,),
+) -> tuple[dict, dict, list[dict], set[int]]:
     """Read one archive and verify that its planned actions were applied."""
     try:
         files = {name: (directory / name).read_bytes() for name in (_METADATA, _EVENTS, _CONTROLS, _FRAMES)}
         metadata = json.loads(files[_METADATA])
         linked = metadata["linked_trace"]
         trace_id = linked["trace_episode_id"]
+        action_dim = linked.get("action_dim", 7)
         initial = metadata["initial_state_sha256"]
         if (
             type(linked["schema_version"]) is not int
             or linked["schema_version"] != 1 or linked["status"] != "completed"
+            or type(action_dim) is not int or action_dim not in supported_action_dims
             or not isinstance(trace_id, str) or not trace_id
             or type(metadata["success"]) is not bool or type(metadata["action_steps"]) is not int
             or metadata.get("infrastructure_error") is not None
@@ -157,7 +161,7 @@ def read_linked_episode(directory: Path) -> tuple[dict, dict, list[dict], set[in
         events = _json_lines(files[_EVENTS])
         frames = _json_lines(files[_FRAMES])
         controls, dispatches = _executed_controls(
-            trace_id, _json_lines(files[_CONTROLS]), events, frames, metadata["action_steps"],
+            trace_id, _json_lines(files[_CONTROLS]), events, frames, metadata["action_steps"], action_dim,
         )
         used = {row["trace_request_id"] for row in controls}
         boundaries = []

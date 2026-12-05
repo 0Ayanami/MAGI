@@ -839,6 +839,10 @@ class OrchestratorProxy:
                         response = {"actions": _np.asarray(response)}
 
                 if action_started is not None:
+                    tool_call = state.tool_registry_call
+                    tool_trace = {}
+                    if tool_call is not None and action_source == tool_call.spec.name:
+                        tool_trace = {"tool_call_id": tool_call.call_id, "tool_id": tool_call.spec.tool_id}
                     state.log({
                         "type": "trace_dispatch",
                         "trace_plan_id": state.trace_plan_id,
@@ -847,6 +851,7 @@ class OrchestratorProxy:
                         "action_source": action_source,
                         "chunk_length": len(response["actions"]),
                         "elapsed_s": time.monotonic() - action_started,
+                        **tool_trace,
                     })
                     response["orchestrator_trace"] = {
                         "trace_episode_id": trace_id,

@@ -16,6 +16,7 @@ from vlm_orchestrator.strategies.base import (
     SessionState,
     StrategyContext,
 )
+from vlm_orchestrator.strategies.tool_registry import TOOL_REGISTRY, ToolCall
 from vlm_orchestrator.vlm import PassthroughVLM
 
 
@@ -69,10 +70,10 @@ def load_events(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
-def run_proxy(tmp_path, observations):
+def run_proxy(tmp_path, observations, strategy_type=FixedPlanStrategy):
     frontend = ObservingFrontend(observations)
     backend = RecordingBackend()
-    strategy = FixedPlanStrategy(StrategyContext(vlm=PassthroughVLM()))
+    strategy = strategy_type(StrategyContext(vlm=PassthroughVLM()))
     proxy = OrchestratorProxy(
         ProxyConfig(log_dir=str(tmp_path), strategy=strategy, backend=backend)
     )
@@ -149,3 +150,30 @@ def test_without_trace_marker_preserves_existing_actions_and_log(tmp_path):
     assert event["type"] == "fixture_decision"
     assert event["sim_step"] == 10
     assert "trace_episode_id" not in event
+
+
+def test_registered_dispatch_propagates_actual_motion_call_id(tmp_path):
+    class SimulatedGrasp:
+        def step(self, _obs, _state):
+            return {"actions": np.zeros((3, 7))}
+
+    class RegisteredGraspStrategy(FixedPlanStrategy):
+        def process(self, obs, state):
+            if state.tool_registry_call is None:
+                state.tool_registry_call = ToolCall(TOOL_REGISTRY["grasp"], 9, {"target": "block"}, 0.0)
+                state.grasp_tool_executor = SimulatedGrasp()
+                state.grasp_tool_active = True
+            else:
+                state.grasp_tool_active = False
+            return super().process(obs, state)
+
+    frontend, backend = run_proxy(tmp_path, [
+        {"prompt": "transfer", "__step": step, "__episode_id": "1", "__trace_episode_id": "first"}
+        for step in (10, 13)
+    ], RegisteredGraspStrategy)
+
+    assert len(backend.observations) == 1
+    grasp, vla = [event for event in frontend.logs_at_send[-1] if event["type"] == "trace_dispatch"]
+    assert (grasp["action_source"], grasp["tool_id"], grasp["tool_call_id"]) == ("grasp", "grasp@1", 9)
+    assert vla["action_source"] == "vla"
+    assert "tool_call_id" not in vla and "tool_id" not in vla

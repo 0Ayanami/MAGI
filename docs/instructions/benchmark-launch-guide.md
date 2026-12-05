@@ -374,6 +374,33 @@ the evaluator's write control. Use held-out tasks inside the candidate's
 binding scope to measure generalization. Out-of-scope tasks measure the
 preservation of native behavior.
 
+### Offline macro-tool candidates
+
+Use the same four linked evaluator artifacts to audit which native tool chains
+were applied. A registered motion dispatch includes its `tool_id` and
+`tool_call_id`. Archives need a same-episode validated registry call, applied
+control and matching terminal result to count the call toward a macro.
+For future RoboLab archives, record `linked_trace.action_dim: 8` in
+`eval_metadata.json` and keep the native joint actions in the control log.
+The repository currently exports linked evaluator archives from LIBERO.
+
+```bash
+python -m vlm_orchestrator.strategies.macro_mining \
+    --episode "$native_episode_one" --episode "$native_episode_two" \
+    --output results/tool-candidates/native-bigrams.json
+```
+
+The miner counts consecutive registered tool pairs on successful episodes
+and preserves their argument flow, action request IDs and source hashes.
+The first supported draft binds RoboLab `grasp@1` and `place@1` with the
+same target passed as the place tool's held-object hint. It requires two or
+more distinct initial states for each argument pattern. Model calls between
+tools are recorded as observed costs. An end-to-end paired rollout is needed
+to measure actual savings. A draft still needs fresh held-target checks,
+placement verification and review before it can be implemented or promoted.
+The P1–P7 LIBERO skill rollout archives use π0.5 dispatches and return
+`no_change` when supplied to this native tool miner.
+
 For the formal experiment, use the frozen 8-failure and 5-success cohort.
 Arm A uses the stock agent. Arm B uses the improved agent with the verified
 update procedure. Pair rounds on task, initial state, model and rollout budget,

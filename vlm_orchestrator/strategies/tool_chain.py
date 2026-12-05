@@ -878,6 +878,7 @@ class ToolChainStrategy(SubgoalStrategy):
             "type": "tool_registry_call",
             "call_id": call.call_id,
             "tool_id": spec.tool_id,
+            "backend": self._env_mode,
             "args": call.args,
             "validated": validation_error is None,
         })
