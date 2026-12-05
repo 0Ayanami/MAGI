@@ -162,6 +162,12 @@ class Args:
     derived from the filename."""
 
     # ── Plus / large-benchmark task filtering ──
+    task_id: int | None = None
+    """Evaluate exactly this index in the selected suite."""
+
+    expected_task_name: str = ""
+    """Verify the suite's full task name when using task_id."""
+
     task_filter: str = ""
     """Only evaluate tasks whose name contains this substring.
     E.g. '_language_' for LIBERO-Plus language perturbation.
@@ -414,6 +420,15 @@ def get_libero_env(task, resolution: int, seed: int, enable_depth: bool = False,
     return env, task_description, camera_K, camera_extrinsic, depth_near, depth_far
 
 
+def resolve_exact_task(task_suite, task_id: int, expected_name: str = "") -> int:
+    if not 0 <= task_id < task_suite.n_tasks:
+        raise ValueError(f"Task ID {task_id} is outside the selected suite")
+    actual = task_suite.get_task(task_id).name
+    if expected_name and actual != expected_name:
+        raise ValueError(f"Task {task_id} name mismatch. Expected {expected_name!r}, observed {actual!r}")
+    return task_id
+
+
 def get_max_steps(task_suite_name: str) -> int:
     """Per-suite episode length limits (from openpi's defaults).
 
@@ -600,6 +615,14 @@ def eval_libero(args: Args) -> None:
     benchmark_dict = libero_benchmark.get_benchmark_dict()
     task_suite = benchmark_dict[args.task_suite_name]()
     num_tasks = task_suite.n_tasks
+    if args.task_id is not None and (args.task_filter or args.task_category or args.task_difficulty):
+        raise ValueError("Exact task selection cannot be combined with task filters")
+    if args.expected_task_name and args.task_id is None:
+        raise ValueError("Expected task name requires an exact task ID")
+    exact_task = (
+        resolve_exact_task(task_suite, args.task_id, args.expected_task_name)
+        if args.task_id is not None else None
+    )
     # Coarse per-suite ceiling (used as fallback for suites without
     # per-task budgets).  Per-task max_steps is recomputed inside the
     # per-task loop when ``task_suite.get_task_max_steps(i)`` exists.
@@ -641,7 +664,7 @@ def eval_libero(args: Args) -> None:
     results: list[dict] = []
 
     # Build task list (with optional filtering for LIBERO-Plus)
-    task_ids = list(range(num_tasks))
+    task_ids = [exact_task] if exact_task is not None else list(range(num_tasks))
     if args.task_filter:
         # Support "INCLUDE!EXCLUDE" syntax: e.g. "_table_!from_table_center"
         parts = args.task_filter.split("!")

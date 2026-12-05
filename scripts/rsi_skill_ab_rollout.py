@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from vlm_orchestrator.skills.catalog import SkillCatalog
 from vlm_orchestrator.skills.distill import read_linked_episode
 from vlm_orchestrator.skills.gate import _cloud_metrics
+from vlm_orchestrator.strategies.rsi import RSIPolicy, collect_prompt_applications
 
 _CASE_FIELDS = ("task_id", "initial_state_index", "initial_state_sha256", "seed", "max_action_steps")
 _CREDENTIALS = ("VLM_API_KEY", "DASHSCOPE_API_KEY", "OPENAI_API_KEY")
@@ -80,7 +81,7 @@ def _profile_receipt(profile: LaunchProfile, catalog: SkillCatalog | None) -> di
 
 
 def _score(
-    attempt: Path, case: dict, model: str, catalog: SkillCatalog | None,
+    attempt: Path, case: dict, model: str, catalog: SkillCatalog | None, policy: RSIPolicy,
 ) -> tuple[Path, dict]:
     paths = sorted(attempt.glob("*/*/eval_metadata.json"))
     if len(paths) != 1:
@@ -129,6 +130,7 @@ def _score(
         "catalog_sha256": catalog.sha256 if catalog else None,
         "selected_skill": selected,
         "applied_skill": active_skill,
+        "prompt_applications": collect_prompt_applications(events, policy),
         **_cloud_metrics(events, model),
     }
 
@@ -205,6 +207,7 @@ def run_rollout(
     if not key or any(char.isspace() for char in key):
         raise ValueError("Invalid cloud credential")
     catalog = SkillCatalog.load(profile.catalog) if profile.catalog else None
+    prompt_policy = RSIPolicy.load(str(profile.policy))
     frozen = runtime | {"trial": case, "profile": _profile_receipt(profile, catalog)}
     case_dir = batch / "trials" / case_id
     previous = sorted(
@@ -212,7 +215,7 @@ def run_rollout(
     )
     complete = _completed_attempt(previous, frozen)
     if complete is not None:
-        episode, metrics = _score(complete, case, runtime["model"], catalog)
+        episode, metrics = _score(complete, case, runtime["model"], catalog, prompt_policy)
         if _read_json(complete / "metrics.json") != metrics:
             raise ValueError("Completed metrics differ from the evaluator archive")
         return episode, metrics
@@ -238,7 +241,8 @@ def run_rollout(
     if profile.skill_context:
         proxy += ["--skill-context"]
     evaluator += [
-        "--task-suite-name", case["suite"], "--task-filter", case["task_filter"],
+        "--task-suite-name", case["suite"], "--task-id", str(case["task_id"]),
+        "--expected-task-name", case["task_filter"],
         "--initial-state-index", str(case["initial_state_index"]), "--seed", str(case["seed"]),
         "--video-out-path", str(attempt / "videos"), "--linked-trace",
     ]
@@ -257,7 +261,7 @@ def run_rollout(
     started_at = time.monotonic()
     try:
         _execute(attempt, commands, env, key, ports, _Deadline(cancel, profile.timeout_s))
-        episode, metrics = _score(attempt, case, runtime["model"], catalog)
+        episode, metrics = _score(attempt, case, runtime["model"], catalog, prompt_policy)
         rsi_run.write_json(attempt / "metrics.json", metrics)
     except (OSError, KeyError, TypeError, ValueError, RuntimeError) as error:
         ledger["status"] = "interrupted" if cancel.is_set() else "infrastructure_error"

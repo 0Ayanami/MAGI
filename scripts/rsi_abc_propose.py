@@ -165,11 +165,12 @@ def full_trace(directory, episode_dir, *, ffmpeg):
     return parts, manifest
 
 
-def freeze_request(directory, *, kind, system, parts, model, endpoint, max_tokens, evidence):
+def freeze_request(directory, *, kind, system, parts, model, endpoint, max_tokens, evidence, response_format=None):
     body = json_bytes({
         "model": model, "temperature": 0, "enable_thinking": False, "max_tokens": max_tokens,
         "n": 1, "stream": False, "messages": [{"role": "system", "content": system},
                                                {"role": "user", "content": parts}],
+        **({"response_format": response_format} if response_format is not None else {}),
     })
     signature = {"kind": kind, "model": model, "endpoint": endpoint, "request_sha256": digest(body),
                  "request_bytes": len(body), "system_prompt_sha256": digest(system.encode("utf-8")),

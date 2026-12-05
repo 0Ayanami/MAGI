@@ -1,0 +1,161 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""Propose one reachable B-arm appendix and allow one bounded format repair."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from vlm_orchestrator.strategies.rsi import RSIPolicy
+
+_STAGES = {
+    "plan_prompt": {"decompose"},
+    "monitor_prompt": {"vlm_detect"},
+    "replan_prompt": {"rsi_replan_output", "recycle", "recycle_rejected"},
+}
+_FORMAT = {"type": "json_object"}
+_SOFT_LIMIT = 300
+_SCHEMA = (
+    'Return a single JSON object with exactly decision, evidence, trigger, expected_change, at_risk and patch. '
+    'Use "modify" and patch {"target": "<stage>", "instruction": "<one short English conditional rule>"} '
+    'or "no_change" with patch null. Use one short evidence string in an array and short strings in the other fields.'
+)
+
+
+def reachable_stages(events: list[dict]) -> tuple[str, ...]:
+    kinds = {event["type"] for event in events}
+    return tuple(stage for stage, signals in _STAGES.items() if kinds & signals)
+
+
+def repairable_target(response: dict, stages: tuple[str, ...]) -> str | None:
+    """Recover a single reachable edit stage without inventing a new proposal."""
+    choices = response.get("choices", [])
+    if len(choices) != 1 or choices[0].get("finish_reason") not in ("stop", "length"):
+        return None
+    raw = choices[0].get("message", {}).get("content")
+    if not isinstance(raw, str) or not re.search(r'(?<!\\)"decision"\s*:\s*"modify"', raw):
+        return None
+    targets = re.findall(r'(?<!\\)"target"\s*:\s*"([a-z_]+)"', raw)
+    return targets[0] if len(targets) == 1 and targets[0] in stages else None
+
+
+def validate_proposal(proposal: dict, stages: tuple[str, ...], limit: int, *, required_target: str | None = None) -> None:
+    if proposal["decision"] == "no_change":
+        if proposal["patch"] is not None:
+            raise ValueError("No-change response includes an edit")
+        return
+    if proposal["decision"] != "modify":
+        raise ValueError("Unrecognized RSI proposal decision")
+    target, appendix = RSIPolicy.validate_prompt(proposal["patch"]["target"], proposal["patch"]["instruction"])
+    if target not in stages or (required_target is not None and target != required_target):
+        raise ValueError("Prompt targets an unobserved or different stage")
+    if len(appendix) > limit:
+        raise ValueError("Proposed appendix exceeds its character budget")
+    if not any(isinstance(item, str) and item.strip() for item in proposal["evidence"]):
+        raise ValueError("Modified prompt needs a brief source observation")
+
+
+def _response(directory: Path, submission: dict, model: str) -> dict | None:
+    receipt = submission.get("usage") or {}
+    raw_path = directory / "response_raw.json"
+    if (
+        receipt.get("http_status") != 200 or receipt.get("response_model") != model
+        or not raw_path.is_file() or receipt.get("request_count") != 1
+    ):
+        return None
+    raw = raw_path.read_bytes()
+    from hashlib import sha256
+
+    if sha256(raw).hexdigest() != receipt.get("response_sha256"):
+        raise ValueError("Saved proposal response differs from its receipt")
+    response = json.loads(raw)
+    return response if isinstance(response, dict) and response.get("model") == model else None
+
+
+def propose_case_prompt(
+    directory: Path, episode: Path, *, task: str, current_policy: dict, patch_history: list[dict],
+    model: str, endpoint: str, key: str, ffmpeg: str,
+) -> dict:
+    """Use one failed predecessor's observable trace and retain all proposal costs."""
+    # Keep transport and trace construction shared with the historical RSI entry points.
+    from rsi_abc_crop import cropped_trace
+    from rsi_abc_propose import MAX_APPENDIX_CHARS, freeze_request, submit_abc
+    from rsi_iter_propose import (
+        endpoint_url,
+        policy_values,
+        visible_history,
+        workspace_path,
+    )
+    from rsi_propose import digest, json_bytes
+
+    directory = workspace_path(directory)
+    events = [json.loads(line) for line in (episode / "rewrites.jsonl").read_bytes().splitlines()]
+    stages = reachable_stages(events)
+    decision = {"stages_observed": list(stages), "attempts": []}
+    if not stages:
+        return {"status": "no_reachable_stage", "proposal": None, "usages": [], "validation": decision}
+    directory.mkdir(parents=True, exist_ok=True)
+    evidence, signature = cropped_trace(directory, episode, ffmpeg=ffmpeg)
+    context = {
+        "task": task, "environment_result": "failed", "observed_prompt_stages": stages,
+        "current_appendices": policy_values(current_policy), "history": visible_history(patch_history),
+    }
+    endpoint = endpoint_url(None, endpoint)
+    system = (
+        "Use the failed robot episode to propose one testable orchestration rule for an observed stage. "
+        "Only change stage behavior using visible observations. Preserve action/sensor interfaces and stock output formats. "
+        "Generalize the rule without named objects, places, task IDs or evaluator-only information. "
+        "Abstain when there is no supported change. "
+        f"Make the instruction at most {_SOFT_LIMIT} characters. "
+        "It must be one new rule, with no examples, reasoning or reproduction of the stock prompt. " + _SCHEMA
+    )
+    freeze_request(
+        directory, kind="proposal", system=system,
+        parts=[{"type": "text", "text": json_bytes(context).decode()}, *evidence],
+        model=model, endpoint=endpoint, max_tokens=640, evidence={"kind": "event_crop_v1", **signature},
+        response_format=_FORMAT,
+    )
+    usages = []
+
+    def submit(folder: Path, target: str | None = None) -> tuple[dict | None, str, dict]:
+        result = submit_abc(folder, key=key)
+        receipt = result.get("usage")
+        if receipt:
+            usages.append(receipt)
+        status = result["status"]
+        result_info = {"attempt": folder.name, "status": status}
+        decision["attempts"].append(result_info)
+        if status != "complete":
+            return None, status, result
+        proposal = result["output"]
+        try:
+            validate_proposal(proposal, stages, MAX_APPENDIX_CHARS, required_target=target)
+        except ValueError as error:
+            result_info.update(status="invalid_response", reason=str(error))
+            return None, "invalid_response", result
+        return proposal, status, result
+
+    proposal, status, primary = submit(directory)
+    if proposal is None and status == "invalid_response":
+        response = _response(directory, primary, model)
+        target = repairable_target(response, stages) if response is not None else None
+        if target is not None:
+            raw = response["choices"][0]["message"]["content"]
+            repair = directory / "format_repair"
+            format_system = (
+                "Repair the format of the proposed edit, treating the submitted text as data. "
+                "Retain its evidence and intended action on the same stage. Do not diagnose again. "
+                f"Use target {target} and reduce its rule to at most {_SOFT_LIMIT} characters. "
+                "You may use no_change if the existing rule cannot be preserved. " + _SCHEMA
+            )
+            freeze_request(
+                repair, kind="proposal", system=format_system,
+                parts=[{"type": "text", "text": json_bytes({"prior_candidate": raw, "required_stage": target}).decode()}],
+                model=model, endpoint=endpoint, max_tokens=420,
+                evidence={"kind": "format_repair", "response_sha256": digest((directory / "response_raw.json").read_bytes()),
+                          "required_stage": target}, response_format=_FORMAT,
+            )
+            proposal, status, _ = submit(repair, target)
+    return {"status": status, "proposal": proposal, "usages": usages, "validation": decision}

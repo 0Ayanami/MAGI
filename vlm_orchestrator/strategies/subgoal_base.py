@@ -41,6 +41,7 @@ from vlm_orchestrator.skills.context import MAX_MATCHES, SkillRecoveryContext, p
 from vlm_orchestrator.vlm import encode_image_b64, parse_json
 
 from .base import OrchestrationStrategy, SessionState, StrategyContext
+from .rsi import prompt_digest
 
 if TYPE_CHECKING:
     from vlm_orchestrator.failure_handlers.base import FailureHandler
@@ -661,6 +662,9 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
         if call_state is not None:
             if call_state.trace_episode_id is not None:
                 trace_call["vlm_call_id"] = call_state.trace_event_seq + 1
+                policy = getattr(self, "rsi_policy", None)
+                if policy is not None and (policy.prompts or policy.instruction):
+                    trace_call["system_prompt_sha256"] = prompt_digest(system_prompt)
                 started = time.monotonic()
             call_state.log({"type": "cloud_request", "model": self.config.vlm_model, **trace_call})
         try:

@@ -450,6 +450,18 @@ paired prefix for cumulative task success. It separates environment failures,
 infrastructure errors and missing results. Offline skill probes and prompt
 feedback are charged to B separately, with online and combined costs shown.
 
+Formal rollouts select by exact suite task ID and verify the full registered
+name before connecting to the proxy. The same identity and initial-state
+digest are checked again in the evaluator archive. The gate can run different
+case pairs concurrently while placing both arms of each pair on one GPU.
+
+Case-local proposals may target only an observed prompt stage. The proposer
+asks for one short rule, checks the existing appendix cap, and may make one
+text-only repair of an attributable format failure. Both attempts count
+toward offline cost. A deployment receipt records the chosen case policy.
+The next rollout's `metrics.json` records `prompt_applications` only when its
+linked Qwen request and completed response carry the assembled prompt digest.
+
 ### LIBERO Standard (4 suites, 10 tasks each)
 
 The core benchmarks. 40 unique tasks total (no overlap with LIBERO-90).

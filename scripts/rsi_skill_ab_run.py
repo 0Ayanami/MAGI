@@ -88,6 +88,9 @@ def _held_out(runtime: Path, cases: list[dict]) -> list[dict]:
     from libero.libero import benchmark
 
     suite = benchmark.get_benchmark_dict()["libero_90"]()
+    for case in cases:
+        if suite.get_task(case["task_id"]).name != case["task_filter"]:
+            raise ValueError(f"Frozen task ID and exact name disagree: {case['case_id']}")
     states = []
     for task_id in HOLDOUT_TASKS:
         task = suite.get_task(task_id)
@@ -135,8 +138,9 @@ def registration(args: argparse.Namespace, batch: Path) -> dict:
                  "from failed B episodes and isolated P6 candidates subject to paired P7 validation.",
             "order": "Alternate A/B order by the frozen case order and round. Pin each pair to the same GPU.",
             "stop": "Score five rounds (one initial round and four reruns) for each case and arm.",
-            "prompt_policy": "Apply a schema-checked appendix to the same failed B case only. Preserve the policy on "
-                             "success or when a proposal is unavailable. No prompt appendix is promoted globally.",
+            "prompt_policy": "Deploy a schema-checked appendix only to the failed B case and an observed stage. Allow "
+                             "one same-stage format repair. Join deployed appendices to subsequent cloud requests. "
+                             "Preserve the policy on success or when a proposal is unavailable.",
             "skill_policy": "Only a passed P7 result may change the experimental B catalog. "
                             "Holdouts are outside the scored cohort. Candidate activation stays inside this batch.",
         },
@@ -237,18 +241,24 @@ class Campaign:
                 raise ValueError("Saved case-local policy changed after update")
             return current
         start = time.monotonic()
-        next_policy, status, usage = policy, "success_retained", []
+        next_policy, status, usage, validation = policy, "success_retained", [], {}
         directory.mkdir(parents=True, exist_ok=True)
         if not metrics["success"]:
             outcome = read_json(episode / "eval_metadata.json")
+            predecessor = self.batch / "rollouts/B" / f"round-{number:02d}" / "trials" / case_id
+            if not episode.resolve().is_relative_to(predecessor.resolve()) or (
+                outcome["task_id"] != case["task_id"] or outcome["initial_state_sha256"] != case["initial_state_sha256"]
+                or outcome["success"] is not False
+            ):
+                raise ValueError("Prompt update requires this case's failed B predecessor")
             seal(directory / "lineage.json", {
                 "scope": case_id, "parent_arm": "B", "parent_round": number,
                 "episode": episode.relative_to(self.batch).as_posix(), "evidence_sha256": digest(episode / "eval_metadata.json"),
                 "parent_policy_sha256": digest(policy),
             })
-            # The legacy improver imports its sibling scripts as top-level modules.
-            from rsi_abc_propose import propose_abc
             from rsi_iter_propose import updated_policy
+
+            from scripts.rsi_skill_ab_prompt import propose_case_prompt
 
             history = []
             for earlier in range(1, number):
@@ -259,14 +269,13 @@ class Campaign:
                         history.append({"iteration": earlier, "patch": patch})
             patch = None
             try:
-                submission = propose_abc(
-                    "C", directory / "proposal", episode, task=outcome["task_description"],
+                submission = propose_case_prompt(
+                    directory / "proposal", episode, task=outcome["task_description"],
                     current_policy=read_json(policy), patch_history=history, model=self.runtime["model"],
                     endpoint=self.runtime["base_url"], key=self.key, ffmpeg=str(self.args.ffmpeg),
-                    failed=True, c_evidence="event_crop_v1",
                 )
                 status = submission["status"]
-                usage = [row for row in (submission.get("diagnosis_usage"), submission.get("usage")) if row]
+                usage, validation = submission["usages"], submission["validation"]
                 if status == "complete":
                     proposal = submission["proposal"]
                     updated = updated_policy(read_json(policy), proposal)
@@ -274,7 +283,7 @@ class Campaign:
                         patch = proposal["patch"]
                         next_policy = directory / "policy.json"
                         seal(next_policy, updated)
-                        status = "applied_case_local"
+                        status = "deployed_case_local"
                     else:
                         status = "no_change"
             except (OSError, RuntimeError, TypeError, ValueError) as error:
@@ -285,12 +294,51 @@ class Campaign:
         cost_path = directory / "cost.json"
         if not cost_path.exists():
             seal(cost_path, _cost(usage, kind="prompt", duration=time.monotonic() - start))
-        seal(receipt, {"status": status, "patch": patch, "policy": next_policy.relative_to(self.batch).as_posix(),
+        seal(receipt, {"status": status, "patch": patch, "validation": validation,
+                       "policy": next_policy.relative_to(self.batch).as_posix(),
                        "policy_sha256": digest(next_policy)})
         return next_policy
 
-    def skill_gate(self, number: int, outcomes: dict) -> None:
+    def gate_pairs(self, folder: Path, stage: dict, parent: Path, candidate: Path) -> tuple[dict, list[dict]]:
         from scripts.rsi_skill_ab_rollout import RolloutIncomplete
+
+        devices = self.frozen["gpus"]
+        rows = {case["case_id"]: case for case in self.cases}
+        rows.update({case["id"]: case for case in self.frozen["gate_holdouts"]})
+        indexed = list(enumerate(stage["plan"]["cases"]))
+
+        def probe_slot(gpu: int, assigned: list) -> tuple[dict, list[dict]]:
+            pairs, costs = {}, []
+            for index, case in assigned:
+                case_id = case["id"]
+                row = rows[case_id] | {"case_id": case_id, "stage_id": stage["stage_id"]}
+                arms = (("baseline", parent), ("candidate", candidate))
+                if index % 2:
+                    arms = arms[::-1]
+                pair = {}
+                for arm, catalog in arms:
+                    try:
+                        episode, stats = self.rollout(folder / "gate" / arm, row, self.profile(self.stock, catalog), gpu)
+                        costs.append(stats)
+                        pair[arm] = str(episode)
+                    except RolloutIncomplete as error:
+                        if self.cancel.is_set():
+                            raise
+                        print(f"Skill gate {case_id}/{arm}: {error}", flush=True)
+                pairs[case_id] = pair
+            return pairs, costs
+
+        with ThreadPoolExecutor(max_workers=len(devices)) as executor:
+            probes = [
+                executor.submit(probe_slot, gpu, indexed[index::len(devices)]) for index, gpu in enumerate(devices)
+            ]
+            batches = [probe.result() for probe in probes]
+        return (
+            {case_id: pair for pairs, _ in batches for case_id, pair in pairs.items()},
+            [row for _, costs in batches for row in costs],
+        )
+
+    def skill_gate(self, number: int, outcomes: dict) -> None:
         from scripts.rsi_skill_ab_update import finish_update, prepare_update
 
         folder = self.batch / "updates" / f"round-{number:02d}" / "skills"
@@ -327,33 +375,13 @@ class Campaign:
         stage_id = stage["stage_id"]
         parent = releases.snapshot_catalog(self.store, stage["parent_id"])
         candidate = self.store / "staging" / stage_id / "catalog.json"
-        rows = {case["case_id"]: case for case in self.cases}
-        rows.update({case["id"]: case for case in self.frozen["gate_holdouts"]})
-        costs = []
-        pairs = {}
-        for index, case in enumerate(stage["plan"]["cases"]):
-            case_id = case["id"]
-            row = rows[case_id] | {"case_id": case_id, "stage_id": stage_id}
-            gpu = self.frozen["gpus"][index % len(self.slots)]
-            pair = {}
-            arms = (("baseline", parent), ("candidate", candidate))
-            if index % 2:
-                arms = arms[::-1]
-            for arm, catalog in arms:
-                try:
-                    episode, stats = self.rollout(folder / "gate" / arm, row, self.profile(self.stock, catalog), gpu)
-                    costs.append(stats)
-                    pair[arm] = str(episode)
-                except RolloutIncomplete as error:
-                    if self.cancel.is_set():
-                        raise
-                    print(f"Skill gate {case_id}/{arm}: {error}", flush=True)
-            pairs[case_id] = pair
         runs = folder / "runs.json"
-        seal(runs, {"schema_version": 1, "stage_id": stage_id, "pairs": pairs})
         cost_path = folder / "cost.json"
-        if not cost_path.exists():
-            seal(cost_path, _cost(costs, kind="skill_gate", duration=time.monotonic() - start))
+        if not runs.exists():
+            pairs, costs = self.gate_pairs(folder, stage, parent, candidate)
+            if not cost_path.exists():
+                seal(cost_path, _cost(costs, kind="skill_gate", duration=time.monotonic() - start))
+            seal(runs, {"schema_version": 1, "stage_id": stage_id, "pairs": pairs})
         result = finish_update(self.store, stage_id, runs, folder / "gate-report.json")
         seal(receipt, result)
         print(f"Round {number:02d} skill gate {result['status']}", flush=True)
