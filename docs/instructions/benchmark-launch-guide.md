@@ -409,6 +409,47 @@ episode latency, action steps, VLM calls, and input/output tokens. Record offlin
 revision time and tokens separately and include them in total cost. Preserve
 all failures and keep infrastructure errors separate from environment outcomes.
 
+### Formal LIBERO skill A/B campaign
+
+The formal campaign reads the marked 13-case pool from the historical
+matched archive. It reuses the registered task, initial state, seed, action
+limit, checkpoint and cloud model. It schedules 130 scored episodes over
+five paired rounds, including the initial round. Each case runs both arms
+on the same GPU and alternates their order.
+
+- A runs stock VoLoAgent with an empty RSI policy throughout.
+- B starts with the frozen native skill catalog and bounded skill context.
+  After a failed episode, B can apply a validated prompt appendix to that
+  case's next B attempt. Successful episodes retain their existing policy.
+  No case-local prompt edit is published to other cases.
+- Each completed wave can compile a new skill from B's own linked
+  trajectories. The P7 validator compares the pending and active skill
+  catalogs in separate paired runs. Tasks 0 and 71 are reserved outside the
+  scored cohort. A successful gate affects only this campaign's B registry.
+
+Launch from the formal campaign checkout after syncing the same commit to
+the server. Paths below are on the server except for the local env file.
+
+```bash
+python -m scripts.rsi_skill_ab_launch "$batch" --host "$host" --project "$remote_checkout" \
+    --runtime "$runtime" --source "$historical_matched_archive" --ffmpeg "$ffmpeg" \
+    --gpus 4 5 6 --env-file "$local_env"
+```
+
+Use `--prepare` to register without starting. The detached launcher returns a
+PID and console path under `results/rsi/$batch`. A restart uses the same
+checkout, batch and GPUs. Supply `--retry` with the operational reason to
+preserve failed attempts and rerun incomplete cells.
+
+```bash
+python -m scripts.rsi_skill_ab_report --run "results/rsi/$batch"
+```
+
+The report uses complete A/B pairs for per-round comparisons and a complete
+paired prefix for cumulative task success. It separates environment failures,
+infrastructure errors and missing results. Offline skill probes and prompt
+feedback are charged to B separately, with online and combined costs shown.
+
 ### LIBERO Standard (4 suites, 10 tasks each)
 
 The core benchmarks. 40 unique tasks total (no overlap with LIBERO-90).
