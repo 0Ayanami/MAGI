@@ -296,6 +296,38 @@ skill or catalog, initial state, model and runtime fixed and toggle
 and fallback steps, and source/sent dimensions. Use the linked cloud usage
 and independent evaluator outcome with those records.
 
+### Offline skill candidates
+
+Pass completed episode directories containing all four linked trace artifacts.
+Use a fresh output path under the candidate results directory.
+
+```bash
+python -m vlm_orchestrator.skills.distill \
+    --template examples/libero/skills/pick_place_v1.json \
+    --episode "$success_episode_one" --episode "$success_episode_two" \
+    --episode "$failure_episode_one" --episode "$failure_episode_two" \
+    --output results/skill-candidates/mug-plate.json
+```
+
+The compiler matches actual controls to dispatches and their observations. It
+coalesces consecutive identical dispatch steps into instruction intervals,
+retains contact and placement witness frames, and hashes all four source
+files. Mug-to-plate candidates need successful independent placement and
+target-contact evidence from at least two initial states within the template
+budgets. A native run can supply physical evidence. The draft still needs to
+verify the skill's own runtime assertion. Repeated linked empty-grasp retries
+without a successful example can propose an earlier native handoff for
+validation. The report keeps the exact supported pairs. Treat its manifest and
+bindings as one pending package when building a validation catalog.
+
+For the formal experiment, use the frozen 8-failure and 5-success cohort.
+Arm A uses the stock agent. Arm B uses the improved agent with the verified
+update procedure. Pair rounds on task, initial state, model and rollout budget,
+and cap the matched reruns at five. Report per-round and cumulative task success,
+episode latency, action steps, VLM calls, and input/output tokens. Record offline
+revision time and tokens separately and include them in total cost. Preserve
+all failures and keep infrastructure errors separate from environment outcomes.
+
 ### LIBERO Standard (4 suites, 10 tasks each)
 
 The core benchmarks. 40 unique tasks total (no overlap with LIBERO-90).
