@@ -136,7 +136,8 @@ def _physical_landmarks(metadata: dict, first: int, last: int) -> tuple[int, int
     return contact, placed
 
 
-def _episode_evidence(directory: Path) -> dict:
+def read_linked_episode(directory: Path) -> tuple[dict, dict, list[dict], set[int]]:
+    """Read one archive and verify that its planned actions were applied."""
     try:
         files = {name: (directory / name).read_bytes() for name in (_METADATA, _EVENTS, _CONTROLS, _FRAMES)}
         metadata = json.loads(files[_METADATA])
@@ -200,7 +201,7 @@ def _episode_evidence(directory: Path) -> dict:
         keyframes = {first, last + 1, *(event["sim_step"] for event in recovery_events)}
         if landmarks is not None:
             keyframes.update((contact + 1, placement + 1))
-        return {
+        evidence = {
             "episode_id": trace_id, "task_id": metadata["task_id"], "success": metadata["success"],
             "initial_state_sha256": initial, "binding": binding,
             "episode_dir": str(directory.resolve()), "policy_controls": len(controls),
@@ -212,6 +213,7 @@ def _episode_evidence(directory: Path) -> dict:
             "observed_grasp_steps": contact - first + 1 if contact is not None else None,
             "observed_place_steps": placement - contact if placement is not None else None,
         }
+        return evidence, metadata, events, used
     except (OSError, KeyError, IndexError, TypeError, ValueError) as error:
         raise ValueError(f"{directory}: {error}") from error
 
@@ -222,7 +224,7 @@ def compile_skill_candidate(
     """Compile exact demonstrated bindings and evidence for held-in validation."""
     unique = {}
     for directory in episode_dirs:
-        row = _episode_evidence(Path(directory))
+        row, _, _, _ = read_linked_episode(Path(directory))
         prior = unique.setdefault(row["episode_id"], row)
         if row["file_sha256"] != prior["file_sha256"]:
             raise ValueError(f'Conflicting archives for episode {row["episode_id"]}')
@@ -241,7 +243,10 @@ def compile_skill_candidate(
             eligibility = "positive"
             successes.append(row)
         row["eligibility"] = eligibility
-    parent = {"skill_id": template.skill_id, **asdict(template)}
+    parent = {
+        "skill_id": template.skill_id, **asdict(template),
+        "targets": list(template.targets), "destinations": list(template.destinations),
+    }
     result = {"schema_version": 1, "template": parent, "evidence": evidence}
     if len({row["initial_state_sha256"] for row in successes}) < 2:
         return result | {"status": "no_change", "reason": "insufficient_independent_successes"}

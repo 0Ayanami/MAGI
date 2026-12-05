@@ -320,6 +320,60 @@ without a successful example can propose an earlier native handoff for
 validation. The report keeps the exact supported pairs. Treat its manifest and
 bindings as one pending package when building a validation catalog.
 
+### LIBERO skill validation and promotion
+
+Use a separate results directory for the release store. Initialize it with
+the current skill catalog and register the plan before running either arm.
+
+```bash
+gate() { python -m vlm_orchestrator.skills.gate "$@"; }
+store=results/skill-gate/registry
+gate init --store "$store" --catalog examples/libero/skills/catalog_v1.json
+gate prepare --store "$store" --candidate "$candidate" --plan "$plan"
+```
+
+The plan has `schema_version: 1` and three other fields.
+
+| Field | Contents |
+| --- | --- |
+| `runtime` | `commit`, `model`, `checkpoint_manifest_sha256`, and `policy_seed`. Include other fixed launch settings here and in every attempt's `config.json`. |
+| `objective` | `metric` and a positive `min_gain`. Use `success` for absolute completion-rate gain or one of `duration_s`, `input_tokens`, `total_tokens`, and `action_steps` for a reduction in the corresponding unit. |
+| `cases` | An array of records with `id`, `split` (`held_in` or `held_out`), `suite`, `task_id`, `initial_state_index`, `initial_state_sha256`, `seed` and `max_action_steps`. Keep task and state identities disjoint across splits. Exclude all candidate source tasks and states from held-out. |
+
+Use the printed IDs from `prepare`. Run the baseline proxy with
+`--skill-catalog "$store/releases/$parent_id/catalog.json"` and the
+candidate proxy with `--skill-catalog "$store/staging/$stage_id/catalog.json"`.
+Launch both with linked tracing and the same frozen runtime settings.
+The runner records `config.json` with the runtime fields and `trial.suite`,
+and `attempt.json` with the completion status in each attempt directory.
+Create an index with `schema_version: 1`, `stage_id`, and `pairs` mapping
+each registered case ID to `baseline` and `candidate` episode directory paths.
+Each episode is two levels below its attempt directory and contains the four
+linked trace files.
+
+```bash
+gate evaluate --store "$store" --stage-id "$stage_id" --runs "$runs" --report "$report"
+gate promote --store "$store" --stage-id "$stage_id" --runs "$runs"
+gate active --store "$store"
+gate rollback --store "$store"
+```
+
+Evaluation verifies the actual actions, catalog and manifest digests, model
+receipts, and independent LIBERO outcomes. Held-in gains require a linked
+execution of the candidate. The cost objective compares successful pairs and
+requires the total cost across successful pairs to hold or improve. Every
+baseline success must be preserved in both splits. Held-out must contain at
+least one baseline success. Missing evidence yields `incomplete`. Safety
+events in the simulator traces and unmet thresholds yield `reject`.
+
+Promotion re-evaluates the archives and atomically updates the release store
+only if the frozen parent is still active. Rollback restores the previous
+snapshot. Start each worker with the catalog path printed by `active` to pin
+its version for the run. Keep the release store and paired archives under
+the evaluator's write control. Use held-out tasks inside the candidate's
+binding scope to measure generalization. Out-of-scope tasks measure the
+preservation of native behavior.
+
 For the formal experiment, use the frozen 8-failure and 5-success cohort.
 Arm A uses the stock agent. Arm B uses the improved agent with the verified
 update procedure. Pair rounds on task, initial state, model and rollout budget,
