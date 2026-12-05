@@ -566,6 +566,8 @@ def main():
     skill_options = parser.add_mutually_exclusive_group()
     skill_options.add_argument("--skill-manifest", help="Explicit pick-and-place skill for LIBERO subgoal mode")
     skill_options.add_argument("--skill-catalog", help="Optional skill retrieval catalog for LIBERO subgoal mode")
+    parser.add_argument("--skill-context", action="store_true",
+                        help="Use bounded current views for VLM recovery after a LIBERO skill fallback")
     parser.add_argument(
         "--robolab-output-dir",
         default=os.path.expanduser("~/robolab/output"),
@@ -623,6 +625,10 @@ def main():
     if (args.skill_manifest or args.skill_catalog) and (args.mode != "subgoal" or args.env != "libero"):
         option = "--skill-manifest" if args.skill_manifest else "--skill-catalog"
         parser.error(f"{option} requires --mode subgoal --env libero")
+    if args.skill_context and (
+        not (args.skill_manifest or args.skill_catalog) or args.failure_monitor != "vlm"
+    ):
+        parser.error("--skill-context requires --skill-manifest or --skill-catalog and --failure-monitor vlm")
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -1107,6 +1113,7 @@ def _build_strategy(args):
             rsi_policy=RSIPolicy.load(args.rsi_policy) if getattr(args, "rsi_policy", None) else None,
             skill_manifest=PickPlaceSkill.load(args.skill_manifest) if getattr(args, "skill_manifest", None) else None,
             skill_catalog=SkillCatalog.load(args.skill_catalog) if getattr(args, "skill_catalog", None) else None,
+            skill_context=getattr(args, "skill_context", False),
         )
 
         initial_strategy = _build_initial_strategy(args, ctx)

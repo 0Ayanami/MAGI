@@ -278,6 +278,24 @@ catalog and manifest hashes, and the selection or abstention reason. The selecte
 entry ID accompanies skill execution and fallback events. Each episode uses the
 manifest selected at startup.
 
+### Compact context for skill recovery
+
+Add `--skill-context` to a LIBERO `subgoal` run using `--failure-monitor vlm`
+and either `--skill-catalog` or `--skill-manifest`. After an activated skill
+hands off to the native monitor, Qwen receives the current subgoal, the local
+fallback evidence, and up to three matching skill summaries. Monitor requests
+use the current primary view and at most one current secondary view. Replan
+requests use the current primary view and retain the allowed subgoal list.
+
+The formatter uses the full RGB frame, limiting its longest edge to 320
+pixels without modifying the original policy observation. The existing
+monitor schedule, response schemas and action routing still apply. A catalog
+abstention follows the original context path. For an A/B comparison, hold the
+skill or catalog, initial state, model and runtime fixed and toggle
+`--skill-context`. The `skill_context` trace records both image counts, frame
+and fallback steps, and source/sent dimensions. Use the linked cloud usage
+and independent evaluator outcome with those records.
+
 ### LIBERO Standard (4 suites, 10 tasks each)
 
 The core benchmarks. 40 unique tasks total (no overlap with LIBERO-90).

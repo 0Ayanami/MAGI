@@ -136,6 +136,7 @@ class SubgoalConfig:
     rsi_policy: RSIPolicy | None = None
     skill_manifest: PickPlaceSkill | None = None
     skill_catalog: SkillCatalog | None = None
+    skill_context: bool = False
 
 
 # ======================================================================
@@ -171,6 +172,11 @@ class SubgoalStrategy(SubgoalBaseStrategy):
     ):
         if config.skill_manifest is not None and config.skill_catalog is not None:
             raise ValueError("Choose an explicit skill manifest or a skill catalog")
+        if config.skill_context and (
+            env_mode != "libero" or failure_monitor != "vlm"
+            or (config.skill_manifest is None and config.skill_catalog is None)
+        ):
+            raise ValueError("Skill context requires a LIBERO skill and the VLM failure monitor")
         super().__init__(
             ctx,
             initial_strategy=initial_strategy,
@@ -192,6 +198,7 @@ class SubgoalStrategy(SubgoalBaseStrategy):
         self.rsi_policy = config.rsi_policy
         self.skill_manifest = config.skill_manifest
         self.skill_catalog = config.skill_catalog
+        self.skill_context_enabled = config.skill_context
 
     # ------------------------------------------------------------------
     # Hooks: check-mode helpers

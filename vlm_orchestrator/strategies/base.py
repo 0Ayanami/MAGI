@@ -16,6 +16,7 @@ import numpy as np
 from vlm_orchestrator.vlm import VLMBackend
 
 if TYPE_CHECKING:
+    from vlm_orchestrator.skills.context import SkillRecoveryContext
     from vlm_orchestrator.skills.libero_pick_place import PickPlaceRun, PickPlaceSkill
 
     from .tool_registry import ToolCall
@@ -67,6 +68,8 @@ class SessionState:
     skill_run: PickPlaceRun | None = field(default=None, repr=False)
     active_skill: PickPlaceSkill | None = field(default=None, repr=False)
     skill_entry_id: str | None = None
+    skill_context_matches: tuple[str, ...] = ()
+    skill_recovery_context: SkillRecoveryContext | None = field(default=None, repr=False)
 
     # --- Action flush signal (forces eval client to discard cached chunk) ---
     flush_actions: bool = False

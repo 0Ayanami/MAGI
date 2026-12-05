@@ -37,6 +37,7 @@ from vlm_orchestrator.failure_handlers.gt_detector import (
     GTFailureResult,
     GTFailureType,
 )
+from vlm_orchestrator.skills.context import MAX_MATCHES, SkillRecoveryContext, prepare_view
 from vlm_orchestrator.vlm import encode_image_b64, parse_json
 
 from .base import OrchestrationStrategy, SessionState, StrategyContext
@@ -302,6 +303,20 @@ def _with_vla_front_cam_note(
     return base_prompt + _FRONT_CAM_NOTE
 
 
+RECYCLE_OUTPUT_FORMAT = """\
+You MUST respond with ONLY a single JSON object — no analysis, no \
+bullet points, no markdown, no explanation before or after. Any \
+non-JSON output will cause a system error.
+
+JSON format (task not done):
+{"remaining": ["green cube"], "subgoals": [{"instruction": "Pick up \
+the green cube and place it in the bin", "target_object": "green \
+cube"}], "done": false}
+
+JSON format (task complete):
+{"remaining": [], "subgoals": [], "done": true}\
+"""
+
 RECYCLE_SYSTEM_PROMPT = """\
 You check whether a robot finished a pick-and-place task by comparing \
 BEFORE and NOW images of the scene.
@@ -324,18 +339,17 @@ Rules:
   invent new subgoal instructions. Return the exact text of the \
   original subgoals that still need to be completed.
 
-You MUST respond with ONLY a single JSON object — no analysis, no \
-bullet points, no markdown, no explanation before or after. Any \
-non-JSON output will cause a system error.
+""" + RECYCLE_OUTPUT_FORMAT
 
-JSON format (task not done):
-{"remaining": ["green cube"], "subgoals": [{"instruction": "Pick up \
-the green cube and place it in the bin", "target_object": "green \
-cube"}], "done": false}
+RECYCLE_CURRENT_SYSTEM_PROMPT = """\
+Replan the remaining tabletop manipulation task using the labeled NOW image \
+and the provided skill fallback observations. Judge task progress by the \
+current positions of the specified objects. Only report completion if the \
+target is visibly at its destination. Use only the exact instructions in \
+the ORIGINAL SUBGOAL LIST, when provided. Do not invent objects, task goals, \
+or previous motion from the current view.
 
-JSON format (task complete):
-{"remaining": [], "subgoals": [], "done": true}\
-"""
+""" + RECYCLE_OUTPUT_FORMAT
 
 # VLABench variant: same recycle logic, generalised away from
 # pick-and-place / "moved to container" framing so non-pick-place tasks
@@ -441,6 +455,7 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
         self.initial_strategy = initial_strategy
         self.skill_manifest: PickPlaceSkill | None = None
         self.skill_catalog: SkillCatalog | None = None
+        self.skill_context_enabled = False
         self._client = None
         self._recycle_count = 0
         self._original_subgoals: list[str] = []
@@ -577,6 +592,7 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
                 getattr(self.ctx, "front_image_key", None)
             ),
             stack_mode_enabled=self._stack_mode_enabled,
+            context_builder_fn=self._format_skill_context if self.skill_context_enabled else None,
         )
 
         logger.info(
@@ -738,6 +754,7 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
         *,
         primary_label: str = "External camera",
         extra_labels: list[str] | None = None,
+        current_only: bool = False,
     ) -> list[dict]:
         """Build user-content with BEFORE and NOW images.
 
@@ -754,7 +771,7 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
 
         Falls back to current-only if *initial_image* is ``None``.
         """
-        if initial_image is None:
+        if initial_image is None and not current_only:
             return SubgoalBaseStrategy._build_image_message(
                 text, current_image, extra_images,
             )
@@ -779,17 +796,18 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
             })
 
         # BEFORE images — interleaved label + image
-        _add_text(f"BEFORE — {primary_label} (scene at episode start):")
-        _add_img(initial_image)
-        if has_before_extra:
-            for i, img in enumerate(initial_extra_images):
-                label = (
-                    extra_labels[i]
-                    if extra_labels and i < len(extra_labels)
-                    else "Wrist camera"
-                )
-                _add_text(f"BEFORE — {label}:")
-                _add_img(img)
+        if not current_only:
+            _add_text(f"BEFORE — {primary_label} (scene at episode start):")
+            _add_img(initial_image)
+            if has_before_extra:
+                for i, img in enumerate(initial_extra_images):
+                    label = (
+                        extra_labels[i]
+                        if extra_labels and i < len(extra_labels)
+                        else "Wrist camera"
+                    )
+                    _add_text(f"BEFORE — {label}:")
+                    _add_img(img)
 
         # NOW images — interleaved label + image
         _add_text(f"NOW — {primary_label} (current scene):")
@@ -807,6 +825,51 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
         # Task context at the end
         _add_text(text)
 
+        return content
+
+    def _format_skill_context(
+        self, state: SessionState, text: str, current_image: np.ndarray,
+        extra_images: list[np.ndarray] | None, *,
+        primary_label: str, extra_labels: list[str] | None = None, stage: str = "monitor",
+    ) -> list[dict] | None:
+        context = state.skill_recovery_context
+        if not self.skill_context_enabled or context is None:
+            return None
+        primary = prepare_view(current_image, primary_label)
+        if primary is None:
+            return None
+        extras = []
+        for index, image in enumerate(extra_images or []):
+            label = extra_labels[index] if extra_labels and index < len(extra_labels) else "Wrist camera"
+            view = prepare_view(image, label)
+            if view is not None:
+                extras.append(view)
+                break
+
+        if stage == "monitor":
+            subgoal = state.subgoals[state.current_subgoal_idx]
+            text = f'Current subgoal: "{subgoal}"\nAssess the current status and decide the action.'
+        content = self._build_check_message(
+            f"{text}\n\n{context.describe()}", None, primary.image,
+            [view.image for view in extras], current_only=True, primary_label=primary.label,
+            extra_labels=[view.label for view in extras],
+        )
+        original_count = 1 + len(extra_images or [])
+        if state.initial_image is not None:
+            original_count += 1
+            if stage == "monitor":
+                original_count += len(state.initial_extra_images or [])
+        state.log({
+            "type": "skill_context",
+            "stage": stage,
+            "entry_id": context.entry_id,
+            "frame_step": state.episode_step,
+            "fallback_step": context.step,
+            "candidate_count": len(context.matches),
+            "original_image_count": original_count,
+            "image_count": 1 + len(extras),
+            "views": [view.trace() for view in (primary, *extras)],
+        })
         return content
 
     # ------------------------------------------------------------------
@@ -847,6 +910,8 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
         state.skill_run = None
         state.active_skill = None
         state.skill_entry_id = None
+        state.skill_context_matches = ()
+        state.skill_recovery_context = None
         state.subgoals = []
         state.current_subgoal_idx = 0
         state.step_at_last_check = state.episode_step
@@ -968,9 +1033,20 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
                 skill = entry.skill
                 run = selection.run
                 state.skill_entry_id = entry.id
+                if self.skill_context_enabled:
+                    eligible = sorted(
+                        (candidate for candidate in selection.candidates if candidate["score"] is not None),
+                        key=lambda candidate: (-candidate["score"], candidate["entry_id"]),
+                    )
+                    state.skill_context_matches = tuple(
+                        f'{candidate["entry_id"]} ({candidate["skill_id"]}, score {candidate["score"]})'
+                        for candidate in eligible[:MAX_MATCHES]
+                    )
         elif skill is not None and self._env_mode == "libero" and image is not None:
             run = skill.bind(prompt, obs, state.episode_step)
         if skill is not None and run is not None:
+            if self.skill_context_enabled and not state.skill_context_matches:
+                state.skill_context_matches = (skill.skill_id,)
             state.active_skill = skill
             state.skill_run = run
             self._apply_new_subgoals(obs, state, [f"pick the {run.target}", prompt])
@@ -1257,6 +1333,13 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
             elif event == "retry":
                 self._apply_new_instruction(obs, state, state.subgoals[0])
             else:
+                if self.skill_context_enabled:
+                    state.skill_recovery_context = SkillRecoveryContext(
+                        step=state.episode_step, entry_id=state.skill_entry_id,
+                        target=run.target, destination=run.destination, phase=prior_phase,
+                        reason=evidence["reason"], matches=state.skill_context_matches,
+                        jaw_width_m=evidence.get("jaw_width_m"), lift_m=evidence.get("lift_m"),
+                    )
                 state.skill_run = None
                 assert state.original_instruction is not None
                 self._original_subgoals = [state.original_instruction]
@@ -3578,11 +3661,8 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
             f"  Recycling attempt {self._recycle_count}/{MAX_RECYCLES}"
         )
 
-        text = (
-            f'Task: "{state.original_instruction}"\n\n'
-            f"Image 1 is BEFORE (episode start). "
-            f"Image 2 is NOW (current).\n"
-        )
+        task_text = f'Task: "{state.original_instruction}"\n\n'
+        text = ""
         if self._original_subgoals:
             numbered = "\n".join(
                 f"  {i+1}. {sg}"
@@ -3615,17 +3695,27 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
         # Only send primary camera — wrist close-ups can confuse
         # the VLM into hallucinating extra objects.
         primary_label, _ = self.ctx.vlm_camera_labels
-        user_content = self._build_check_message(
-            text, state.initial_image, current_image,
-            extra_images=None, initial_extra_images=None,
-            primary_label=primary_label,
-        )
-
+        compact = None
+        if regression_context is None and self.skill_context_enabled and state.skill_recovery_context is not None:
+            subgoal = state.subgoals[state.current_subgoal_idx]
+            compact = self._format_skill_context(
+                state, f'{task_text}Current subgoal: "{subgoal}"\n{text}', current_image,
+                None, primary_label=primary_label, stage="replan",
+            )
         recycle_prompt = (
             RECYCLE_SYSTEM_PROMPT_VLABENCH
             if self.ctx.prompt_style == "vlabench"
             else RECYCLE_SYSTEM_PROMPT
         )
+        if compact is None:
+            user_content = self._build_check_message(
+                task_text + "Image 1 is BEFORE (episode start). Image 2 is NOW (current).\n" + text,
+                state.initial_image, current_image,
+                extra_images=None, initial_extra_images=None, primary_label=primary_label,
+            )
+        else:
+            user_content = compact
+            recycle_prompt = RECYCLE_CURRENT_SYSTEM_PROMPT
         recycle_prompt = _with_vla_front_cam_note(
             recycle_prompt,
             use_front_camera=bool(
@@ -3665,6 +3755,7 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
                 return False
             result = self._apply_recycle_subgoals(obs, state, data)
             if result:
+                state.skill_recovery_context = None
                 # Centralized post-recycle cleanup: reset detectors,
                 # configure GT, flush stale action chunks, and notify
                 # subclass hooks (e.g. scene-edit GDino re-detection).

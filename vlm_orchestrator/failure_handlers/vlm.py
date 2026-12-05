@@ -78,6 +78,7 @@ def _build_system_prompt(
     *,
     use_front_camera: bool = False,
     stack_mode_enabled: bool = False,
+    current_only: bool = False,
 ) -> str:
     """Build the system prompt with the available action vocabulary.
 
@@ -172,19 +173,31 @@ to the red block" instead of "the right bin". If the subgoal uses a \
 direction, first apply the flip to find which object it means in the \
 image, then re-describe by visual features."""
 
+    image_context = """You receive two sets of images:
+- **BEFORE** images: the scene at the START of the episode (for reference).
+- **NOW** images: the current scene."""
+    goal_context = """You also receive the overall task instruction, the current subgoal, and \
+any remaining subgoals after the current one."""
+    goal_rule = "Use the BEFORE images and overall task to understand the goal."
+    replan_rule = """Do NOT replan just because the scene looks different from BEFORE. \
+  Only replan if the current subgoal is impossible or the plan no \
+  longer makes sense given the NOW scene."""
+    if current_only:
+        image_context = "You receive labeled NOW views of the current scene."
+        goal_context = "You receive the current subgoal and local observations from skill fallback."
+        goal_rule = "Use the task text to identify the goal and the NOW views to check it."
+        replan_rule = "Only replan if the current subgoal is impossible or the plan no longer makes sense given the NOW scene."
+
     return f"""\
 You are monitoring a robot arm executing a tabletop manipulation task.
 
-You receive two sets of images:
-- **BEFORE** images: the scene at the START of the episode (for reference).
-- **NOW** images: the current scene.
+{image_context}
 {front_cam_block}
 
-You also receive the overall task instruction, the current subgoal, and \
-any remaining subgoals after the current one.
+{goal_context}
 
 HOW TO REASON:
-- Use the BEFORE images and overall task to understand the goal.
+- {goal_rule}
 - Use the NOW images, current subgoal, and remaining subgoals to \
   understand the current state and what still needs to happen.
 - Decide whether the robot can keep executing the current subgoal \
@@ -220,9 +233,7 @@ IMPORTANT RULES:
 - Only say "failure" if the robot is clearly stuck, has picked up the \
   WRONG object, or has been making no progress for a long time.
 - When in doubt, say "in_progress" with action "continue".
-- Do NOT replan just because the scene looks different from BEFORE. \
-  Only replan if the current subgoal is impossible or the plan no \
-  longer makes sense given the NOW scene.
+- {replan_rule}
 
 Output ONLY valid JSON (no markdown, no explanation):
 {{"status": "...", "action": "...", "reason": "brief explanation"}}"""
@@ -340,6 +351,7 @@ class VLMFailureHandler(FailureHandler):
         use_front_camera: bool = False,
         stack_mode_enabled: bool = False,
         prompt_hook: Callable | None = None,
+        context_builder_fn: Callable | None = None,
     ):
         self._vlm_call = vlm_call_fn
         self._build_check_message = image_builder_fn
@@ -349,6 +361,7 @@ class VLMFailureHandler(FailureHandler):
         self._primary_label = primary_label
         self._extra_labels = extra_labels
         self._prompt_hook = prompt_hook
+        self._context_builder = context_builder_fn
 
         if recovery_mode not in _ACTION_SETS:
             raise ValueError(
@@ -361,6 +374,14 @@ class VLMFailureHandler(FailureHandler):
             use_front_camera=use_front_camera,
             stack_mode_enabled=stack_mode_enabled,
         )
+        self._current_system_prompt = None
+        if context_builder_fn is not None:
+            self._current_system_prompt = _build_system_prompt(
+                self._available_actions,
+                use_front_camera=use_front_camera,
+                stack_mode_enabled=stack_mode_enabled,
+                current_only=True,
+            )
 
         # Per-episode state — sim step at which the last VLM check
         # fired.  Cadence is gated by step delta against
@@ -432,19 +453,29 @@ class VLMFailureHandler(FailureHandler):
 
         # Build message with BEFORE + NOW images
         extra_images = self._get_extra_images(obs)
-        user_content = self._build_check_message(
-            text,
-            state.initial_image,
-            current_image,
-            extra_images,
-            initial_extra_images=state.initial_extra_images,
-            primary_label=self._primary_label,
-            extra_labels=self._extra_labels,
-        )
+        user_content = None
+        if self._context_builder is not None:
+            user_content = self._context_builder(
+                state, text, current_image, extra_images,
+                primary_label=self._primary_label, extra_labels=self._extra_labels,
+            )
+        system_prompt = self._system_prompt
+        if user_content is None:
+            user_content = self._build_check_message(
+                text,
+                state.initial_image,
+                current_image,
+                extra_images,
+                initial_extra_images=state.initial_extra_images,
+                primary_label=self._primary_label,
+                extra_labels=self._extra_labels,
+            )
+        else:
+            assert self._current_system_prompt is not None
+            system_prompt = self._current_system_prompt
 
         # VLM call
         t0 = time.time()
-        system_prompt = self._system_prompt
         if self._prompt_hook is not None:
             system_prompt = self._prompt_hook("monitor_prompt", system_prompt, state)
         try:
