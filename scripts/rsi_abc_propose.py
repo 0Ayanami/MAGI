@@ -204,7 +204,7 @@ def read_reason(response):
     return value
 
 
-def settle_call(directory, manifest, call, raw):
+def settle_call(directory, manifest, call, raw, *, proposal_parser=parse_proposal):
     call.update({"response_sha256": digest(raw), "schema_valid": False})
     output = None
     if call.get("http_status") != 200:
@@ -228,7 +228,7 @@ def settle_call(directory, manifest, call, raw):
                 output = {"content": choice["message"]["content"]}
                 name = "probe.json"
             else:
-                proposal = parse_proposal(response)
+                proposal = proposal_parser(response)
                 updated_policy({"prompts": {}}, proposal)
                 if proposal["patch"] and len(proposal["patch"]["instruction"]) > MAX_APPENDIX_CHARS:
                     raise ValueError("Proposed appendix exceeds its character budget")
@@ -237,12 +237,12 @@ def settle_call(directory, manifest, call, raw):
             atomic_json(directory / name, output)
             call.update({"status": "complete", "schema_valid": True})
         except (AttributeError, ValueError, KeyError, TypeError) as exc:
-            call.update({"status": "invalid_response", "error_type": type(exc).__name__})
+            call.update({"status": "invalid_response", "error_type": type(exc).__name__, "validation_error": str(exc)})
     atomic_json(directory / "call.json", call)
     return {"status": call["status"], "output": output, "usage": call}
 
 
-def submit_abc(directory, *, key):
+def submit_abc(directory, *, key, proposal_parser=parse_proposal):
     import httpx2
 
     manifest = read_json(directory / "input_manifest.json")
@@ -268,7 +268,7 @@ def submit_abc(directory, *, key):
         raw = raw_path.read_bytes()
         if call.get("response_sha256", digest(raw)) != digest(raw):
             raise ValueError("Archived raw output does not match its recorded hash")
-        return settle_call(directory, manifest, call, raw)
+        return settle_call(directory, manifest, call, raw, proposal_parser=proposal_parser)
 
     started = time.perf_counter()
     try:
@@ -288,7 +288,7 @@ def submit_abc(directory, *, key):
     temporary = raw_path.with_name(raw_path.name + ".writing")
     temporary.write_bytes(reply.content)
     temporary.replace(raw_path)
-    return settle_call(directory, manifest, call, reply.content)
+    return settle_call(directory, manifest, call, reply.content, proposal_parser=proposal_parser)
 
 
 def propose_abc(arm, destination, episode_dir, *, task, current_policy, patch_history,

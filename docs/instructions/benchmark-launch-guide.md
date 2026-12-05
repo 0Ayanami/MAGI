@@ -424,8 +424,9 @@ on the same GPU and alternates their order.
   No case-local prompt edit is published to other cases.
 - Each completed wave can compile a new skill from B's own linked
   trajectories. The P7 validator compares the pending and active skill
-  catalogs in separate paired runs. Tasks 0 and 71 are reserved outside the
-  scored cohort. A successful gate affects only this campaign's B registry.
+  catalogs in separate paired runs. Tasks 19 and 36 are reserved outside the
+  scored cohort. At least one holdout baseline must succeed to establish
+  regression coverage. A successful gate affects only this campaign's B registry.
 
 Launch from the formal campaign checkout after syncing the same commit to
 the server. Paths below are on the server except for the local env file.
@@ -456,9 +457,10 @@ digest are checked again in the evaluator archive. The gate can run different
 case pairs concurrently while placing both arms of each pair on one GPU.
 
 Case-local proposals may target only an observed prompt stage. The proposer
-asks for one short rule, checks the existing appendix cap, and may make one
-text-only repair of an attributable format failure. Both attempts count
-toward offline cost. A deployment receipt records the chosen case policy.
+takes a compact decision trace and up to four camera time pairs. It asks for
+one short rule in a four-field JSON object and checks the existing appendix cap.
+One text-only repair can address an attributable format failure. Both attempts
+count toward offline cost. A deployment receipt records the chosen case policy.
 The next rollout's `metrics.json` records `prompt_applications` only when its
 linked Qwen request and completed response carry the assembled prompt digest.
 

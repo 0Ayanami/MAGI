@@ -9,7 +9,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from scripts.rsi_skill_ab_prompt import propose_case_prompt, reachable_stages
+from scripts.rsi_skill_ab_prompt import (
+    compact_evidence,
+    propose_case_prompt,
+    reachable_stages,
+)
 from vlm_orchestrator.strategies.base import SessionState
 from vlm_orchestrator.strategies.rsi import (
     RSIPolicy,
@@ -49,6 +53,23 @@ def test_rsi_appendix_counts_only_linked_completed_requests():
         collect_prompt_applications(state.log_entries, RSIPolicy())
 
 
+def test_compact_evidence_preserves_order_and_caps_camera_pairs():
+    steps = [10, 15, 20, 25, 30, 35]
+    frames = [{"sim_step": step, "view": view} for step in steps for view in ("primary", "wrist")]
+    trace = {
+        "events": [{"event": "decompose", "sim_step": 14}, {"event": "vlm_detect", "sim_step": 29}],
+        "dispatch_runs": [{"instruction": "open the drawer", "steps": [10, 15]}],
+        "controls": {"rows": [[step, [0.1] * 7] for step in steps]},
+    }
+    parts = [{"type": "text", "text": json.dumps(trace)}]
+    for index in range(len(frames)):
+        parts.extend([{"type": "text", "text": str(index)}, {"type": "image_url", "index": index}])
+    compact, selected_steps = compact_evidence(parts, frames)
+    assert selected_steps == [10, 15, 30, 35]
+    assert [part["index"] for part in compact if "index" in part] == [0, 1, 2, 3, 8, 9, 10, 11]
+    assert [row["step"] for row in json.loads(compact[0]["text"])["selected_controls"]] == selected_steps
+
+
 @pytest.mark.parametrize(
     ("first_status", "repaired_stage", "expected_status", "count"),
     [
@@ -70,10 +91,17 @@ def test_prompt_repair_is_bounded_and_keeps_observed_stage(tmp_path, monkeypatch
     episode.mkdir()
     (episode / "rewrites.jsonl").write_text('{"type":"decompose"}\n', encoding="utf-8")
     monkeypatch.setattr(rsi_iter_propose, "workspace_path", Path)
-    monkeypatch.setattr(rsi_abc_crop, "cropped_trace", lambda *args, **kwargs: ([], {"evidence_sha256": "a" * 64}))
+    def crop(directory, *_args, **_kwargs):
+        (directory / "trace_manifest.json").write_text('{"frames":[{"sim_step":10}]}', encoding="utf-8")
+        return [
+            {"type": "text", "text": '{"events":[],"dispatch_runs":[],"controls":{"rows":[]}}'},
+            {"type": "text", "text": "Initial frame"}, {"type": "image_url", "image_url": {"url": "fixture"}},
+        ], {"evidence_sha256": "a" * 64}
+
+    monkeypatch.setattr(rsi_abc_crop, "cropped_trace", crop)
     calls = []
 
-    def submit(folder, *, key):
+    def submit(folder, *, key, proposal_parser):
         assert key == "sample-key"
         calls.append(folder)
         repair = folder.name == "format_repair"
@@ -81,19 +109,18 @@ def test_prompt_repair_is_bounded_and_keeps_observed_stage(tmp_path, monkeypatch
         instruction = "If the drawer is closed, establish access before moving the object." if repair else "x" * 851
         candidate = {
             "decision": "no_change" if first_status == "no_change" else "modify",
-            "evidence": ["The first placement was planned before access was established."],
-            "trigger": "", "expected_change": "", "at_risk": "",
-            "patch": None if first_status == "no_change" else {
-                "target": repaired_stage if repair else "plan_prompt", "instruction": instruction,
-            },
+            "evidence": "The first placement was planned before access was established.",
+            "target": None if first_status == "no_change" else (repaired_stage if repair else "plan_prompt"),
+            "instruction": None if first_status == "no_change" else instruction,
         }
-        raw = json.dumps({
+        response = {
             "model": model,
             "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(candidate)}}],
-        }).encode()
+        }
+        raw = json.dumps(response).encode()
         (folder / "response_raw.json").write_bytes(raw)
         return {
-            "status": status, "output": candidate if status == "complete" else None,
+            "status": status, "output": proposal_parser(response) if status == "complete" else None,
             "usage": {"http_status": 200 if status != "http_error" else 429, "request_count": 1,
                       "response_model": model, "response_sha256": hashlib.sha256(raw).hexdigest()},
         }

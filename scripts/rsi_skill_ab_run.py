@@ -28,7 +28,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "examples/libero/skills"
 FAILED = {65, 34, 89, 16, 8, 23, 76, 3}
 PASSED = {63, 38, 68, 72, 67}
-HOLDOUT_TASKS = (0, 71)
+# Gate-only tasks outside the 13 scored cases. Pair a neighboring pick-and-place
+# binding with a different object/placement so regression has positive coverage.
+HOLDOUT_TASKS = (19, 36)
 IDENTITY = ("suite", "task_id", "initial_state_index", "initial_state_sha256", "seed", "max_action_steps")
 ROUNDS = 5
 MEMORY_FRACTION = 0.44
