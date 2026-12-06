@@ -27,13 +27,16 @@ import logging
 import time
 from typing import Any, Callable
 
+from vlm_orchestrator.skills.stage_acceptance import RECOVERY_VIEW_TOOL, recovery_frame_hashes, recovery_frames
 from vlm_orchestrator.vlm import parse_json
 
 from .base import (
     ACTION_CONTINUE,
     ACTION_GRASP,
+    ACTION_INSPECT_RECOVERY_VIEW,
     ACTION_NEXT,
     ACTION_PLACE,
+    ACTION_RELEASE_GRIPPER,
     ACTION_REPLAN,
     FailureHandler,
     HandlerResult,
@@ -51,6 +54,9 @@ logger = logging.getLogger(__name__)
 
 _ACTION_SETS: dict[str, set[str]] = {
     "replan": {ACTION_NEXT, ACTION_CONTINUE, ACTION_REPLAN},
+    "libero_tools": {
+        ACTION_NEXT, ACTION_CONTINUE, ACTION_REPLAN, ACTION_INSPECT_RECOVERY_VIEW, ACTION_RELEASE_GRIPPER,
+    },
     "replan_grasp": {
         ACTION_NEXT, ACTION_CONTINUE, ACTION_REPLAN, ACTION_GRASP,
     },
@@ -105,6 +111,16 @@ def _build_system_prompt(
             "wrong object picked, no visible progress) OR the current "
             "plan is not working. Replan the remaining subtasks from "
             "the current scene state."
+        )
+    if ACTION_INSPECT_RECOVERY_VIEW in available_actions:
+        action_descriptions.append(
+            '- "inspect_recovery_view" — request new front and side images when occlusion prevents verifying '
+            'an important scene state. Use at most once per episode.'
+        )
+    if ACTION_RELEASE_GRIPPER in available_actions:
+        action_descriptions.append(
+            '- "release_gripper" — open the jaws in place. Use at most once per episode, with status "failure", '
+            'when you clearly see the wrong object held directly over a clear support surface.'
         )
     if ACTION_GRASP in available_actions:
         action_descriptions.append(
@@ -408,9 +424,11 @@ class VLMFailureHandler(FailureHandler):
 
         Returns ``None`` if it's not time to check yet.
         """
-        # Not time to check yet
-        if (state.episode_step - self._step_at_last_check
-                < self._check_interval):
+        view_id = (
+            getattr(state, "recovery_view_id", None)
+            if ACTION_INSPECT_RECOVERY_VIEW in self._available_actions else None
+        )
+        if view_id is None and state.episode_step - self._step_at_last_check < self._check_interval:
             return None
 
         # No subgoals to check against
@@ -453,11 +471,30 @@ class VLMFailureHandler(FailureHandler):
 
         # Build message with BEFORE + NOW images
         extra_images = self._get_extra_images(obs)
+        extra_labels = self._extra_labels
+        views = recovery_frames(obs, view_id, state.episode_step)
+        if view_id is not None:
+            state.recovery_view_id = None
+            if not views:
+                state.log({"type": "recovery_tool_result", "tool_id": RECOVERY_VIEW_TOOL,
+                           "invocation_id": view_id, "status": "unavailable"})
+        if views:
+            camera_labels = [
+                self._extra_labels[index] if self._extra_labels and index < len(self._extra_labels)
+                else f"Camera {index + 1}"
+                for index in range(len(extra_images or []))
+            ]
+            extra_labels = [*camera_labels, *(f"Requested LIBERO {camera}" for camera in views)]
+            extra_images = [*(extra_images or []), *views.values()]
+        if ACTION_INSPECT_RECOVERY_VIEW in self._available_actions:
+            used_tools = getattr(state, "libero_used_tools", set())
+            if used_tools:
+                text += "\nAlready used this episode: " + ", ".join(sorted(used_tools)) + "."
         user_content = None
         if self._context_builder is not None:
             user_content = self._context_builder(
                 state, text, current_image, extra_images,
-                primary_label=self._primary_label, extra_labels=self._extra_labels,
+                primary_label=self._primary_label, extra_labels=extra_labels,
             )
         system_prompt = self._system_prompt
         if user_content is None:
@@ -468,7 +505,7 @@ class VLMFailureHandler(FailureHandler):
                 extra_images,
                 initial_extra_images=state.initial_extra_images,
                 primary_label=self._primary_label,
-                extra_labels=self._extra_labels,
+                extra_labels=extra_labels,
             )
         else:
             assert self._current_system_prompt is not None
@@ -485,6 +522,9 @@ class VLMFailureHandler(FailureHandler):
             logger.warning(f"  VLM detection call failed: {e}; continuing")
             return None
 
+        if views:
+            state.log({"type": "recovery_tool_result", "tool_id": RECOVERY_VIEW_TOOL,
+                       "invocation_id": view_id, "status": "captured", "frame_sha256": recovery_frame_hashes(views)})
         logger.info(f"  VLM detect raw ({elapsed:.1f}s): {raw[:500]}")
 
         # Parse result

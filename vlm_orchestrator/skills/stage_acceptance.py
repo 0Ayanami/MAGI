@@ -4,8 +4,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
+
+import numpy as np
 
 from vlm_orchestrator.vlm import parse_json
 
@@ -102,6 +105,25 @@ def audit_stage_transition(metadata: dict) -> dict | None:
             break
         previous = row
     return audit
+
+
+def recovery_frames(obs: dict, invocation_id: int | None, step: int) -> dict[str, np.ndarray]:
+    packet = obs.get("__recovery_view")
+    if (invocation_id is None or not isinstance(packet, dict)
+            or packet.get("invocation_id") != invocation_id or packet.get("step") != step):
+        return {}
+    frames = packet.get("frames", {})
+    if not isinstance(frames, dict):
+        return {}
+    return {
+        camera: image for camera in RECOVERY_CAMERAS
+        if isinstance(image := frames.get(camera), np.ndarray)
+        and image.shape == (256, 256, 3) and image.dtype == np.uint8
+    }
+
+
+def recovery_frame_hashes(frames: dict[str, np.ndarray]) -> dict[str, str]:
+    return {camera: hashlib.sha256(image.tobytes()).hexdigest() for camera, image in frames.items()}
 
 
 def audit_recovery_views(events: list[dict], metadata: dict) -> dict:

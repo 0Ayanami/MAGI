@@ -87,6 +87,13 @@ def _sanitize_filename(text: str, max_len: int = 80) -> str:
     return slug[:max_len] or "unknown"
 
 
+def _make_libero_release_chunk() -> np.ndarray:
+    # LIBERO uses six end-effector deltas and -1 to open the gripper.
+    actions = np.zeros((5, 7), dtype=np.float32)
+    actions[:, -1] = -1.0
+    return actions
+
+
 def _make_hold_chunk_for_obs(obs: dict) -> np.ndarray:
     """Synthesize a hold-position robolab action chunk from current obs.
 
@@ -671,7 +678,7 @@ class OrchestratorProxy:
                     "observation/camera_",
                     "gt_seg/",
                 )
-                _STRIP_EXACT = {"gt_state", "ground_truth_done", "__recovery_view"}
+                _STRIP_EXACT = {"gt_state", "ground_truth_done", "__recovery_view", "__libero_tools"}
                 vla_obs = {
                     k: v for k, v in obs.items()
                     if (
@@ -685,7 +692,11 @@ class OrchestratorProxy:
                 # ---- grasp_with_tool: bypass VLA ----
                 # When a planned grasp is active, generate actions
                 # locally instead of forwarding to the VLA server.
-                if (
+                if state.libero_release_id is not None and obs.get("__libero_tools") is True:
+                    action_source = "release_gripper"
+                    response = {"actions": _make_libero_release_chunk()}
+                    state.libero_release_id = None
+                elif (
                     getattr(state, "grasp_tool_active", False)
                     and state.grasp_tool_executor is not None
                 ):

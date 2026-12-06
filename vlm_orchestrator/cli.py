@@ -307,6 +307,7 @@ def main():
             "replan", "replan_grasp", "grasp",
             "place", "replan_place",          # place-only analogs
             "tools", "replan_tools",           # combined grasp + place
+            "libero_tools",
             # Signal handler modes (hardcoded recovery policy)
             "retry", "template", "vlm", "vlm_grasp",
             # GT handler modes
@@ -629,6 +630,10 @@ def main():
         parser.error(f"{option} requires --mode subgoal --env libero")
     if args.stage_acceptance and (args.mode != "subgoal" or args.env != "libero"):
         parser.error("--stage-acceptance requires --mode subgoal --env libero")
+    if args.recovery_mode == "libero_tools" and (
+        args.mode != "subgoal" or args.env != "libero" or args.stage_acceptance
+    ):
+        parser.error("libero_tools requires LIBERO subgoal mode without stage-acceptance overrides")
     if args.observation_recovery and not args.stage_acceptance:
         parser.error("--observation-recovery requires --stage-acceptance")
     if args.skill_context and (
@@ -741,7 +746,7 @@ def main():
     _VLM_RECOVERY_MODES = (
         "replan", "replan_grasp", "grasp",
         "place", "replan_place",
-        "tools", "replan_tools",
+        "tools", "replan_tools", "libero_tools",
     )
     _SIGNAL_RECOVERY_MODES = ("retry", "template", "vlm", "vlm_grasp")
     _GT_RECOVERY_MODES = ("grasp_first", "place_first", "tools_first")

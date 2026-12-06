@@ -75,6 +75,8 @@ class SessionState:
     stage_budget_reported: bool = False
     stage_close_confirmation_pending: bool = False
     recovery_view_id: int | None = None
+    libero_release_id: int | None = None
+    libero_used_tools: set[str] = field(default_factory=set)
 
     # --- Action flush signal (forces eval client to discard cached chunk) ---
     flush_actions: bool = False

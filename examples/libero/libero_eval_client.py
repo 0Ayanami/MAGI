@@ -154,6 +154,7 @@ class Args:
     camera_calibration: bool = False
     """Send fixed camera calibration to the proxy for projecting proprioception."""
     observation_recovery: bool = False
+    libero_recovery_tools: bool = False
     """Render additional fixed cameras when requested by the stage verifier."""
 
     prompt_override: str = "__keep__"
@@ -954,7 +955,9 @@ def eval_libero(args: Args) -> None:
 
                     if not action_plan:
                         view_id = last_response.get("orchestrator_recovery_view_id")
-                        if args.observation_recovery and type(view_id) is int:
+                        if args.libero_recovery_tools:
+                            wire_obs["__libero_tools"] = True
+                        if (args.observation_recovery or args.libero_recovery_tools) and type(view_id) is int:
                             views = capture_recovery_views(env.env.sim, view_id, t)
                             wire_obs["__recovery_view"] = views
                             episode_metadata.setdefault("recovery_views", []).append({

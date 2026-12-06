@@ -96,6 +96,8 @@ def _executed_controls(
                 row["observation_wall_time_s"] != post_frame.get("observation_wall_time_s"))
         ):
             raise ValueError(f"Policy control at step {step} does not link to its dispatch")
+        if dispatch["action_source"] == "release_gripper" and action != [0.0] * 6 + [-1.0]:
+            raise ValueError(f"Release control at step {step} differs from the LIBERO open command")
         offsets[request] = offset + 1
     return policy, dispatches
 

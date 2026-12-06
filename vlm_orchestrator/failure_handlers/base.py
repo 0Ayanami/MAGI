@@ -45,8 +45,12 @@ ACTION_CONTINUE = "continue"  # keep working with current instruction
 ACTION_GRASP = "grasp_tool"   # activate grasp tool for target object
 ACTION_PLACE = "place_tool"   # activate place tool at a destination
 
+ACTION_INSPECT_RECOVERY_VIEW = "inspect_recovery_view"
+ACTION_RELEASE_GRIPPER = "release_gripper"
+
 VALID_ACTIONS = {
     ACTION_NEXT, ACTION_REPLAN, ACTION_CONTINUE, ACTION_GRASP, ACTION_PLACE,
+    ACTION_INSPECT_RECOVERY_VIEW, ACTION_RELEASE_GRIPPER,
 }
 
 

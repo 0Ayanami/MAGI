@@ -46,6 +46,7 @@ class LaunchProfile:
     timeout_s: float = 600.0
     stage_acceptance: bool = False
     observation_recovery: bool = False
+    libero_recovery_tools: bool = False
 
 
 class _Deadline:
@@ -85,11 +86,13 @@ def _profile_receipt(profile: LaunchProfile, catalog: SkillCatalog | None) -> di
         "timeout_s": profile.timeout_s,
         **({"stage_acceptance": True} if profile.stage_acceptance else {}),
         **({"observation_recovery": True} if profile.observation_recovery else {}),
+        **({"libero_recovery_tools": True} if profile.libero_recovery_tools else {}),
     }
 
 
 def _score(
     attempt: Path, case: dict, model: str, catalog: SkillCatalog | None, policy: RSIPolicy,
+    *, libero_recovery_tools: bool = False,
 ) -> tuple[Path, dict]:
     paths = sorted(attempt.glob("*/*/eval_metadata.json"))
     if len(paths) != 1:
@@ -129,6 +132,18 @@ def _score(
         None,
     )
     applications = collect_prompt_applications(events, policy)
+    tool_metrics = {}
+    if libero_recovery_tools:
+        release_ids = {
+            event["invocation_id"] for event in events if event["type"] == "libero_release_requested"
+        }
+        releases = [
+            event for event in events if event["type"] == "trace_dispatch"
+            and event["action_source"] == "release_gripper" and event["trace_request_id"] in requests
+        ]
+        if len(release_ids) > 1 or any(event["trace_request_id"] not in release_ids for event in releases):
+            raise ValueError("Executed release tool does not match an accepted request")
+        tool_metrics = {"release_gripper": {"requested": len(release_ids), "executed": len(releases)}}
     return episode_path, {
         "episode": str(episode_path),
         "episode_id": episode_id,
@@ -143,6 +158,7 @@ def _score(
         "executed_prompt_applications": [app for app in applications if app["trace_request_id"] in requests],
         "stage_acceptance": audit_stage_transition(metadata),
         "recovery_views": audit_recovery_views(events, metadata),
+        **tool_metrics,
         **_cloud_metrics(events, model),
     }
 
@@ -227,7 +243,8 @@ def run_rollout(
     )
     complete = _completed_attempt(previous, frozen)
     if complete is not None:
-        episode, metrics = _score(complete, case, runtime["model"], catalog, prompt_policy)
+        episode, metrics = _score(complete, case, runtime["model"], catalog, prompt_policy,
+                                  libero_recovery_tools=profile.libero_recovery_tools)
         if _read_json(complete / "metrics.json") != metrics:
             raise ValueError("Completed metrics differ from the evaluator archive")
         return episode, metrics
@@ -257,6 +274,9 @@ def run_rollout(
     if profile.observation_recovery:
         proxy += ["--observation-recovery"]
         evaluator += ["--observation-recovery"]
+    if profile.libero_recovery_tools:
+        proxy[proxy.index("--recovery-mode") + 1] = "libero_tools"
+        evaluator += ["--libero-recovery-tools"]
     evaluator += [
         "--task-suite-name", case["suite"], "--task-id", str(case["task_id"]),
         "--expected-task-name", case["task_filter"],
@@ -278,7 +298,8 @@ def run_rollout(
     started_at = time.monotonic()
     try:
         _execute(attempt, commands, env, key, ports, _Deadline(cancel, profile.timeout_s))
-        episode, metrics = _score(attempt, case, runtime["model"], catalog, prompt_policy)
+        episode, metrics = _score(attempt, case, runtime["model"], catalog, prompt_policy,
+                                  libero_recovery_tools=profile.libero_recovery_tools)
         rsi_run.write_json(attempt / "metrics.json", metrics)
     except (OSError, KeyError, TypeError, ValueError, RuntimeError) as error:
         ledger["status"] = "interrupted" if cancel.is_set() else "infrastructure_error"

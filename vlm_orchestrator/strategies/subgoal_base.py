@@ -11,7 +11,6 @@ decomposition format, check logic, and any per-frame processing.
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import time
 from contextvars import ContextVar
@@ -23,8 +22,10 @@ from vlm_orchestrator.failure_handlers.base import (
     HandlerResult,
     ACTION_CONTINUE,
     ACTION_GRASP,
+    ACTION_INSPECT_RECOVERY_VIEW,
     ACTION_NEXT,
     ACTION_PLACE,
+    ACTION_RELEASE_GRIPPER,
     ACTION_REPLAN,
     STATUS_FAILURE,
 )
@@ -45,6 +46,8 @@ from vlm_orchestrator.skills.stage_acceptance import (
     RECOVERY_VIEW_TOOL,
     STAGE_SYSTEM_PROMPT,
     parse_stage_verdict,
+    recovery_frame_hashes,
+    recovery_frames,
     stage_question,
     stage_task,
 )
@@ -933,6 +936,8 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
         state.stage_budget_reported = False
         state.stage_close_confirmation_pending = False
         state.recovery_view_id = None
+        state.libero_release_id = None
+        state.libero_used_tools.clear()
         state.subgoals = []
         state.current_subgoal_idx = 0
         state.step_at_last_check = state.episode_step
@@ -1403,19 +1408,12 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
 
     @staticmethod
     def _stage_recovery_views(obs: dict, state: SessionState) -> dict[str, np.ndarray]:
-        result = obs.get("__recovery_view")
-        if (state.recovery_view_id is None or not isinstance(result, dict)
-                or result.get("invocation_id") != state.recovery_view_id
-                or result.get("step") != state.episode_step):
+        views = recovery_frames(obs, state.recovery_view_id, state.episode_step)
+        if not views:
             return {}
-        frames = result.get("frames", {})
-        if not isinstance(frames, dict):
-            return {}
-        views = {camera: image for camera in RECOVERY_CAMERAS if isinstance(image := frames.get(camera), np.ndarray)
-                 and image.shape == (256, 256, 3) and image.dtype == np.uint8}
         state.log({"type": "recovery_tool_result", "tool_id": RECOVERY_VIEW_TOOL,
                    "invocation_id": state.recovery_view_id, "status": "captured" if views else "unavailable",
-                   "frame_sha256": {key: hashlib.sha256(image.tobytes()).hexdigest() for key, image in views.items()}})
+                   "frame_sha256": recovery_frame_hashes(views)})
         return views
 
     def _run_active_skill(self, obs: dict, state: SessionState) -> tuple[dict, SessionState]:
@@ -1468,6 +1466,32 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
                 state.active_skill = None
                 state.skill_entry_id = None
         return self.ctx.set_prompt(obs, state.rewritten_instruction), state
+
+    def _request_libero_tool(self, obs: dict, state: SessionState, result: HandlerResult) -> None:
+        action = result.action
+        if self._recovery_mode != "libero_tools" or obs.get("__libero_tools") is not True:
+            error = "backend_unavailable"
+        elif action in state.libero_used_tools:
+            error = "budget_exhausted"
+        elif action == ACTION_RELEASE_GRIPPER and result.status != STATUS_FAILURE:
+            error = "failure_required"
+        else:
+            error = None
+        if error:
+            state.log({"type": "libero_tool_rejected", "tool": action, "error": error})
+            return
+
+        state.libero_used_tools.add(action)
+        if action == ACTION_INSPECT_RECOVERY_VIEW:
+            state.recovery_view_id = state.infer_count
+            state.log({"type": "recovery_tool_requested", "tool_id": RECOVERY_VIEW_TOOL,
+                       "invocation_id": state.infer_count, "cameras": list(RECOVERY_CAMERAS),
+                       "evidence": result.reason})
+        else:
+            state.libero_release_id = state.infer_count
+            state.flush_actions = True
+            state.log({"type": "libero_release_requested", "invocation_id": state.infer_count,
+                       "reason": result.reason})
 
     def _execute_handler_result(
         self,
@@ -1524,6 +1548,9 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
                         "  VLM handler: last subgoal done, "
                         "all subgoals complete"
                     )
+
+        elif result.action in (ACTION_INSPECT_RECOVERY_VIEW, ACTION_RELEASE_GRIPPER):
+            self._request_libero_tool(obs, state, result)
 
         elif result.action == ACTION_REPLAN:
             logger.info(
