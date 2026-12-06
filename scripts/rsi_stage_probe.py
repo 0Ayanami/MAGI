@@ -30,14 +30,15 @@ def main() -> None:
     parser.add_argument("batch")
     parser.add_argument("--source-freeze", required=True, type=Path)
     parser.add_argument("--gpu", required=True, type=int)
+    parser.add_argument("--task", type=int, choices=(23, 65), nargs="+", default=(65, 23))
     parser.add_argument("--retry", help="Reason for retrying an infrastructure failure")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9_-]+", args.batch):
         parser.error("Invalid batch name")
     source = read_json(args.source_freeze)
-    cases = {case["task_id"]: case for case in source["cases"] if case["task_id"] in (23, 65)}
-    if set(cases) != {23, 65}:
-        parser.error("Both Task23 and Task65 must be part of the registered source experiment")
+    cases = {case["task_id"]: case for case in source["cases"] if case["task_id"] in args.task}
+    if set(cases) != set(args.task):
+        parser.error("Every requested task must be part of the registered source experiment")
     runtime = Path(source["runtime_directory"])
     catalog = SKILLS / "catalog_v1.json"
     ffmpeg = Path(source["ffmpeg"])
@@ -64,6 +65,8 @@ def main() -> None:
         })
         outcomes = {}
         for task_id, arms in ((65, (False, True)), (23, (True, False))):
+            if task_id not in cases:
+                continue
             for enabled in arms:
                 profile = LaunchProfile(runtime, runtime / "checkpoints/pi05_libero", ffmpeg, policy,
                                         catalog=catalog, skill_context=True, stage_acceptance=enabled)

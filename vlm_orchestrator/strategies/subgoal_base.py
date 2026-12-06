@@ -1214,7 +1214,7 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
             return self._run_active_skill(obs, state)
 
         if state.stage_acceptance_task is not None:
-            if state.current_subgoal_idx == 0 and self._verify_stage(obs, state):
+            if state.current_subgoal_idx == 0 and self._verify_stage(obs, state) == "pass":
                 self._advance_subgoal(obs, state)
                 state.flush_actions = True
             return self.ctx.set_prompt(obs, state.rewritten_instruction), state
@@ -1343,10 +1343,10 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
     # Handler result execution
     # ------------------------------------------------------------------
 
-    def _verify_stage(self, obs: dict, state: SessionState) -> bool:
+    def _verify_stage(self, obs: dict, state: SessionState) -> str:
         task_id = state.stage_acceptance_task
         if task_id is None or state.episode_step < state.next_stage_check_step:
-            return False
+            return "unknown"
         state.next_stage_check_step = state.episode_step + 20
         image = self.ctx.get_vlm_image(obs)
         if image is None:
@@ -1356,7 +1356,7 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
             verdict, evidence = parse_stage_verdict(self._vlm_call(STAGE_SYSTEM_PROMPT, content, max_tokens=128))
         state.log({"type": "stage_acceptance", "task_id": task_id, "status": verdict,
                    "evidence": evidence, "subgoal_idx": state.current_subgoal_idx})
-        return verdict == "pass"
+        return verdict
 
     def _run_active_skill(self, obs: dict, state: SessionState) -> tuple[dict, SessionState]:
         skill = state.active_skill

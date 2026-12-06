@@ -71,8 +71,12 @@ def test_task65_requires_identity_before_dispatched_placement(make_strategy):
     assert tick(strategy, state, 15, prompt=task, z=.24, finger=.02) == pick
     assert tick(strategy, state, 20, prompt=task, z=.24, finger=.02) == pick
     assert tick(strategy, state, 25, prompt=task, z=.24, finger=.02) == pick
+    assert tick(strategy, state, 40, prompt=task, z=.24, finger=.02) == pick
+    assert strategy._vlm_call.call_count == 1
     assert not state.flush_actions
-    assert tick(strategy, state, 40, prompt=task, z=.24, finger=.02) == task
+    assert tick(strategy, state, 45, prompt=task, z=.24, finger=.04) == pick
+    assert tick(strategy, state, 50, prompt=task, z=.24, finger=.02) == pick
+    assert tick(strategy, state, 55, prompt=task, z=.24, finger=.02) == task
     assert state.flush_actions
     assert event_count(state, "skill_transition") == 1
 

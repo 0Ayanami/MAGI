@@ -100,9 +100,10 @@ class PickPlaceRun:
     phase: str = "grasp"
     held_width_m: float | None = None
     retry_used: bool = False
+    grasp_identity_rejected: bool = False
 
     def observe(
-        self, skill: PickPlaceSkill, obs: dict, step: int, *, accept_grasp: Callable[[], bool] | None = None,
+        self, skill: PickPlaceSkill, obs: dict, step: int, *, accept_grasp: Callable[[], str] | None = None,
     ) -> tuple[str, dict] | None:
         if step <= self.last_step:
             return None
@@ -123,15 +124,20 @@ class PickPlaceRun:
         self.low_z_m = min(self.low_z_m, z)
         lift = z - self.low_z_m
         evidence["lift_m"] = lift
+        if width >= _OPEN_WIDTH_M:
+            self.grasp_identity_rejected = False
         contact_width = _EMPTY_WIDTH_M < width < _OPEN_WIDTH_M and lift >= _LIFT_MIN_M
         if (
             contact_width and self.held_width_m is not None
             and abs(width - self.held_width_m) <= _WIDTH_CHANGE_MAX_M
         ):
-            if accept_grasp is not None and not accept_grasp():
-                if elapsed >= skill.grasp_steps:
-                    return "fallback", {"reason": "grasp_identity_unconfirmed", **evidence}
-                return None
+            if accept_grasp is not None:
+                verdict = "fail" if self.grasp_identity_rejected else accept_grasp()
+                self.grasp_identity_rejected = verdict == "fail"
+                if verdict != "pass":
+                    if elapsed >= skill.grasp_steps:
+                        return "fallback", {"reason": "grasp_identity_unconfirmed", **evidence}
+                    return None
             self.phase = "place"
             self.phase_started = step
             return "transition", {"reason": "stable_contact_width_and_lift", **evidence}
