@@ -11,6 +11,7 @@ decomposition format, check logic, and any per-frame processing.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 from contextvars import ContextVar
@@ -38,7 +39,15 @@ from vlm_orchestrator.failure_handlers.gt_detector import (
     GTFailureType,
 )
 from vlm_orchestrator.skills.context import MAX_MATCHES, SkillRecoveryContext, prepare_view
-from vlm_orchestrator.skills.stage_acceptance import STAGE_SYSTEM_PROMPT, parse_stage_verdict, stage_question, stage_task
+from vlm_orchestrator.skills.stage_acceptance import (
+    RECOVERY_CAMERAS,
+    RECOVERY_VIEW_PROMPT,
+    RECOVERY_VIEW_TOOL,
+    STAGE_SYSTEM_PROMPT,
+    parse_stage_verdict,
+    stage_question,
+    stage_task,
+)
 from vlm_orchestrator.vlm import encode_image_b64, parse_json
 
 from .base import OrchestrationStrategy, SessionState, StrategyContext
@@ -922,6 +931,7 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
         )
         state.next_stage_check_step = state.episode_step
         state.stage_budget_reported = False
+        state.recovery_view_id = None
         state.subgoals = []
         state.current_subgoal_idx = 0
         state.step_at_last_check = state.episode_step
@@ -1217,6 +1227,7 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
             if state.current_subgoal_idx == 0 and self._verify_stage(obs, state) == "pass":
                 self._advance_subgoal(obs, state)
                 state.flush_actions = True
+                state.recovery_view_id = None
             return self.ctx.set_prompt(obs, state.rewritten_instruction), state
 
         # ==============================================================
@@ -1349,14 +1360,54 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
             return "unknown"
         state.next_stage_check_step = state.episode_step + 20
         image = self.ctx.get_vlm_image(obs)
+        can_request = (task_id == 23 and getattr(self, "observation_recovery_enabled", False)
+                       and state.recovery_view_id is None)
+        extra_views = {}
+        request = False
         if image is None:
             verdict, evidence = "unknown", "missing_current_camera"
         else:
-            content = self._build_image_message(stage_question(task_id), image, self.ctx.get_vlm_extra_images(obs))
-            verdict, evidence = parse_stage_verdict(self._vlm_call(STAGE_SYSTEM_PROMPT, content, max_tokens=128))
+            extra_views = self._stage_recovery_views(obs, state)
+            if extra_views:
+                views = self.ctx.get_vlm_extra_images(obs) or []
+                primary, labels = self.ctx.vlm_camera_labels
+                content = self._build_check_message(stage_question(task_id), None, image,
+                                                     [*views, *extra_views.values()],
+                                                     primary_label=primary,
+                                                     extra_labels=[*labels[:len(views)], *extra_views],
+                                                     current_only=True)
+            else:
+                content = self._build_image_message(stage_question(task_id), image, self.ctx.get_vlm_extra_images(obs))
+            system = STAGE_SYSTEM_PROMPT + (RECOVERY_VIEW_PROMPT if can_request else "")
+            verdict, evidence, request = parse_stage_verdict(
+                self._vlm_call(system, content, max_tokens=160 if can_request else 128), view_available=can_request,
+            )
+        if request:
+            state.recovery_view_id = state.infer_count
+            state.log({"type": "recovery_tool_requested", "tool_id": RECOVERY_VIEW_TOOL,
+                       "invocation_id": state.recovery_view_id, "cameras": list(RECOVERY_CAMERAS), "evidence": evidence})
         state.log({"type": "stage_acceptance", "task_id": task_id, "status": verdict,
-                   "evidence": evidence, "subgoal_idx": state.current_subgoal_idx})
+                   "evidence": evidence, "subgoal_idx": state.current_subgoal_idx,
+                   **({"recovery_view_id": state.recovery_view_id, "recovery_cameras": list(extra_views)}
+                      if extra_views else {})})
         return verdict
+
+    @staticmethod
+    def _stage_recovery_views(obs: dict, state: SessionState) -> dict[str, np.ndarray]:
+        result = obs.get("__recovery_view")
+        if (state.recovery_view_id is None or not isinstance(result, dict)
+                or result.get("invocation_id") != state.recovery_view_id
+                or result.get("step") != state.episode_step):
+            return {}
+        frames = result.get("frames", {})
+        if not isinstance(frames, dict):
+            return {}
+        views = {camera: image for camera in RECOVERY_CAMERAS if isinstance(image := frames.get(camera), np.ndarray)
+                 and image.shape == (256, 256, 3) and image.dtype == np.uint8}
+        state.log({"type": "recovery_tool_result", "tool_id": RECOVERY_VIEW_TOOL,
+                   "invocation_id": state.recovery_view_id, "status": "captured" if views else "unavailable",
+                   "frame_sha256": {key: hashlib.sha256(image.tobytes()).hexdigest() for key, image in views.items()}})
+        return views
 
     def _run_active_skill(self, obs: dict, state: SessionState) -> tuple[dict, SessionState]:
         skill = state.active_skill

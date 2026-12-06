@@ -671,7 +671,7 @@ class OrchestratorProxy:
                     "observation/camera_",
                     "gt_seg/",
                 )
-                _STRIP_EXACT = {"gt_state", "ground_truth_done"}
+                _STRIP_EXACT = {"gt_state", "ground_truth_done", "__recovery_view"}
                 vla_obs = {
                     k: v for k, v in obs.items()
                     if (
@@ -890,6 +890,8 @@ class OrchestratorProxy:
                 if getattr(state, "flush_actions", False):
                     response["orchestrator_flush_actions"] = True
                     state.flush_actions = False
+                if state.recovery_view_id is not None:
+                    response["orchestrator_recovery_view_id"] = state.recovery_view_id
 
                 # Frame-level metadata for annotated videos
                 response["orchestrator_use_front_camera"] = bool(

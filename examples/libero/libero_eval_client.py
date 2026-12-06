@@ -153,6 +153,8 @@ class Args:
     """Join proxy plans and action chunks to executed controls and the evaluator outcome."""
     camera_calibration: bool = False
     """Send fixed camera calibration to the proxy for projecting proprioception."""
+    observation_recovery: bool = False
+    """Render additional fixed cameras when requested by the stage verifier."""
 
     prompt_override: str = "__keep__"
     """Override every task's prompt with this string before sending
@@ -568,6 +570,18 @@ def save_rsi_camera_archive(directory: pathlib.Path, frames: list[RsiCameraFrame
     ))
 
 
+def capture_recovery_views(sim, invocation_id: int, step: int) -> dict:
+    from vlm_orchestrator.skills.stage_acceptance import RECOVERY_CAMERAS
+
+    frames = {}
+    for name in RECOVERY_CAMERAS:
+        if name not in sim.model.camera_names:
+            continue
+        image = sim.render(camera_name=name, height=LIBERO_ENV_RESOLUTION, width=LIBERO_ENV_RESOLUTION)
+        frames[name] = np.ascontiguousarray(image[::-1, ::-1])
+    return {"invocation_id": invocation_id, "step": step, "frames": frames}
+
+
 def execute_control(env, action: list[float], sim_step: int,
                     control_phase: str, records: list[dict] | None, *,
                     trace_link: dict | None = None):
@@ -939,6 +953,15 @@ def eval_libero(args: Args) -> None:
                         ))
 
                     if not action_plan:
+                        view_id = last_response.get("orchestrator_recovery_view_id")
+                        if args.observation_recovery and type(view_id) is int:
+                            views = capture_recovery_views(env.env.sim, view_id, t)
+                            wire_obs["__recovery_view"] = views
+                            episode_metadata.setdefault("recovery_views", []).append({
+                                "invocation_id": view_id, "step": t,
+                                "frame_sha256": {name: hashlib.sha256(frame.tobytes()).hexdigest()
+                                                 for name, frame in views["frames"].items()},
+                            })
                         # ── Query orchestrator proxy for actions ──
                         response = client.infer(wire_obs)
                         last_response = response

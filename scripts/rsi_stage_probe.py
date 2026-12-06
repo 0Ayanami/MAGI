@@ -31,10 +31,13 @@ def main() -> None:
     parser.add_argument("--source-freeze", required=True, type=Path)
     parser.add_argument("--gpu", required=True, type=int)
     parser.add_argument("--task", type=int, choices=(23, 65), nargs="+", default=(65, 23))
+    parser.add_argument("--observation-recovery", action="store_true", help="Compare guarded Task23 with and without recovery views")
     parser.add_argument("--retry", help="Reason for retrying an infrastructure failure")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9_-]+", args.batch):
         parser.error("Invalid batch name")
+    if args.observation_recovery and set(args.task) != {23}:
+        parser.error("Use --task 23 for the observation recovery comparison")
     source = read_json(args.source_freeze)
     cases = {case["task_id"]: case for case in source["cases"] if case["task_id"] in args.task}
     if set(cases) != set(args.task):
@@ -62,21 +65,27 @@ def main() -> None:
             "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
             "source_sha256": digest(args.source_freeze), "catalog_sha256": digest(catalog),
             "gpu": args.gpu, "cases": list(cases.values()), "runtime": source["runtime"],
+            "observation_recovery_comparison": args.observation_recovery,
         })
         outcomes = {}
         for task_id, arms in ((65, (False, True)), (23, (True, False))):
             if task_id not in cases:
                 continue
             for enabled in arms:
+                recovery = args.observation_recovery and enabled
+                accepted = args.observation_recovery or enabled
                 profile = LaunchProfile(runtime, runtime / "checkpoints/pi05_libero", ffmpeg, policy,
-                                        catalog=catalog, skill_context=True, stage_acceptance=enabled)
-                label = "guarded" if enabled else "parent"
+                                        catalog=catalog, skill_context=True, stage_acceptance=accepted,
+                                        observation_recovery=recovery)
+                label = "guarded" if accepted else "parent"
+                if recovery:
+                    label = "guarded_with_observation"
                 cell = output / label
                 _, stats = run_rollout(cell, cases[task_id], source["runtime"], profile, gpu=args.gpu, ports=ports,
                                        key=key.strip(), cancel=active, retry=args.retry)
                 outcomes.setdefault(str(task_id), {})[label] = stats
                 seal(output / f"task{task_id}-{label}.json", stats)
-                print(task_id, label, stats["success"], stats["stage_acceptance"], flush=True)
+                print(task_id, label, stats["success"], stats["stage_acceptance"], stats["recovery_views"], flush=True)
         seal(output / "report.json", outcomes)
 
 

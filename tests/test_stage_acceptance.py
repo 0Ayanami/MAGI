@@ -3,7 +3,11 @@
 import pytest
 
 from scripts.rsi_skill_ab_prompt import evaluate_prompt_pair
-from vlm_orchestrator.skills.stage_acceptance import audit_stage_transition
+from vlm_orchestrator.skills.stage_acceptance import (
+    RECOVERY_VIEW_TOOL,
+    audit_recovery_views,
+    audit_stage_transition,
+)
 
 
 @pytest.mark.parametrize("proof", [True, False, None])
@@ -32,3 +36,16 @@ def test_prompt_gate_requires_executed_receipt_and_observed_repair(executed, par
                       "stage_acceptance": {"status": physical}},
     }
     assert evaluate_prompt_pair(pair, "monitor_prompt", "digest")["passed"] is passed
+
+
+def test_recovery_view_receipt_requires_matching_evaluator_capture():
+    frames = {"sideview": "image-hash"}
+    events = [
+        {"type": "recovery_tool_requested", "tool_id": RECOVERY_VIEW_TOOL, "invocation_id": 2},
+        {"type": "recovery_tool_result", "tool_id": RECOVERY_VIEW_TOOL, "invocation_id": 2,
+         "status": "captured", "sim_step": 35, "frame_sha256": frames},
+    ]
+    record = {"invocation_id": 2, "step": 35, "frame_sha256": frames}
+    assert audit_recovery_views(events, {"recovery_views": [record]})["used"][0]["step"] == 35
+    with pytest.raises(ValueError, match="do not match"):
+        audit_recovery_views(events, {"recovery_views": [record | {"step": 40}]})

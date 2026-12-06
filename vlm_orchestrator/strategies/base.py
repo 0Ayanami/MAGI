@@ -73,6 +73,7 @@ class SessionState:
     stage_acceptance_task: int | None = None
     next_stage_check_step: int = 0
     stage_budget_reported: bool = False
+    recovery_view_id: int | None = None
 
     # --- Action flush signal (forces eval client to discard cached chunk) ---
     flush_actions: bool = False

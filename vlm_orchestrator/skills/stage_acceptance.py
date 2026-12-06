@@ -38,9 +38,16 @@ _VISUAL_CHECKS = {
         "frame with no visible opening. Ignore the other drawers. If the bottom drawer is obscured, answer unknown.",
 }
 STAGE_SYSTEM_PROMPT = (
-    'Verify the condition using only the current camera images. Return one JSON object with exactly two fields. '
+    'Verify the condition using only the current camera images. Return one JSON object. '
     'Use status "pass", "fail", or "unknown" and a short evidence string describing what is visible. '
     'Use "unknown" when the evidence is unclear. The intended instruction is not evidence of completion.'
+)
+RECOVERY_VIEW_TOOL = "capture_recovery_view@1"
+RECOVERY_CAMERAS = ("sideview", "frontview")
+RECOVERY_VIEW_PROMPT = (
+    ' Add an action field. When status is "unknown" because the lower drawer is obscured, '
+    'set action to "capture_recovery_view" to request fresh side and front camera views. '
+    'For a visible open or closed drawer, set action to null.'
 )
 
 
@@ -53,16 +60,19 @@ def stage_question(task_id: int) -> str:
     return _VISUAL_CHECKS[task_id]
 
 
-def parse_stage_verdict(response: str) -> tuple[str, str]:
+def parse_stage_verdict(response: str, *, view_available: bool = False) -> tuple[str, str, bool]:
     try:
         parsed = parse_json(response)
     except (TypeError, ValueError):
         parsed = None
-    if (isinstance(parsed, dict) and set(parsed) == {"status", "evidence"}
+    fields = {"status", "evidence", "action"} if view_available else {"status", "evidence"}
+    if (isinstance(parsed, dict) and set(parsed) == fields
             and parsed["status"] in ("pass", "fail", "unknown")
             and isinstance(parsed["evidence"], str) and parsed["evidence"].strip()):
-        return parsed["status"], parsed["evidence"].strip()[:240]
-    return "unknown", "invalid_verifier_response"
+        action = parsed.get("action")
+        if action is None or (action == "capture_recovery_view" and parsed["status"] == "unknown"):
+            return parsed["status"], parsed["evidence"].strip()[:240], action is not None
+    return "unknown", "invalid_verifier_response", False
 
 
 def audit_stage_transition(metadata: dict) -> dict | None:
@@ -92,3 +102,19 @@ def audit_stage_transition(metadata: dict) -> dict | None:
             break
         previous = row
     return audit
+
+
+def audit_recovery_views(events: list[dict], metadata: dict) -> dict:
+    calls = {event["invocation_id"] for event in events if event["type"] == "recovery_tool_requested"
+             and event.get("tool_id") == RECOVERY_VIEW_TOOL}
+    captures = {(row["invocation_id"], row["step"]): row["frame_sha256"]
+                for row in metadata.get("recovery_views", [])}
+    used = []
+    for event in events:
+        if event["type"] != "recovery_tool_result" or event.get("status") != "captured":
+            continue
+        invocation, step = event["invocation_id"], event["sim_step"]
+        if invocation not in calls or captures.get((invocation, step)) != event["frame_sha256"]:
+            raise ValueError("Recovery camera frames do not match the evaluator capture")
+        used.append({"step": step, "invocation_id": invocation, "camera_names": sorted(event["frame_sha256"])})
+    return {"requested": len(calls), "used": used}

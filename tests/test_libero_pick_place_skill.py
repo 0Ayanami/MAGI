@@ -21,13 +21,14 @@ GRASP = "pick the white mug"
 
 @pytest.fixture
 def make_strategy():
-    def make(*, enabled=True, hitl=None, stages=False):
+    def make(*, enabled=True, hitl=None, stages=False, observation_recovery=False):
         manifest = PickPlaceSkill.load(MANIFEST) if enabled else None
         initial = Mock()
         initial.process.side_effect = lambda obs, state: (obs, state)
         strategy = SubgoalStrategy(
             StrategyContext(vlm=PassthroughVLM()),
-            SubgoalConfig(check_interval=5, skill_manifest=manifest, stage_acceptance=stages),
+            SubgoalConfig(check_interval=5, skill_manifest=manifest, stage_acceptance=stages,
+                          observation_recovery=observation_recovery),
             env_mode="libero",
             initial_strategy=initial,
             hitl_state=hitl,
@@ -94,6 +95,30 @@ def test_task23_does_not_send_open_until_close_is_confirmed(make_strategy):
     assert tick(strategy, state, 35, prompt=task) == "open the top drawer"
     assert state.flush_actions
     strategy._decompose_and_setup.assert_not_called()
+
+
+def test_task23_requests_and_uses_only_fresh_linked_camera_evidence(make_strategy):
+    strategy = make_strategy(stages=True, observation_recovery=True)
+    strategy._vlm_call = Mock(side_effect=[
+        '{"status":"unknown","evidence":"gripper blocks the drawer","action":"capture_recovery_view"}',
+        '{"status":"unknown","evidence":"view is still blocked"}',
+        '{"status":"pass","evidence":"drawer is flush in the side view"}',
+    ])
+    state = SessionState(episode_id=1)
+    task = "close the bottom drawer of the cabinet and open the top drawer"
+    close = "close the bottom drawer of the cabinet"
+    assert tick(strategy, state, 10, prompt=task) == close
+    assert tick(strategy, state, 15, prompt=task) == close
+    request_id = state.recovery_view_id
+    assert request_id is not None
+    frame = np.zeros((256, 256, 3), dtype=np.uint8)
+    obs = {"invocation_id": request_id, "step": 15, "frames": {"sideview": frame}}
+    assert tick(strategy, state, 35, prompt=task, __recovery_view=obs) == close
+    assert event_count(state, "recovery_tool_result") == 0
+    assert tick(strategy, state, 55, prompt=task, __recovery_view=obs | {"step": 55}) == "open the top drawer"
+    assert event_count(state, "recovery_tool_result") == 1
+    assert any("sideview" in item.get("text", "") for item in strategy._vlm_call.call_args.args[1])
+    assert state.recovery_view_id is None
 
 
 def test_skill_switches_prompt_after_distinct_lifted_observations(make_strategy):

@@ -18,7 +18,10 @@ from types import SimpleNamespace
 from vlm_orchestrator.skills.catalog import SkillCatalog
 from vlm_orchestrator.skills.distill import read_linked_episode
 from vlm_orchestrator.skills.gate import _cloud_metrics
-from vlm_orchestrator.skills.stage_acceptance import audit_stage_transition
+from vlm_orchestrator.skills.stage_acceptance import (
+    audit_recovery_views,
+    audit_stage_transition,
+)
 from vlm_orchestrator.strategies.rsi import RSIPolicy, collect_prompt_applications
 
 _CASE_FIELDS = ("task_id", "initial_state_index", "initial_state_sha256", "seed", "max_action_steps")
@@ -42,6 +45,7 @@ class LaunchProfile:
     skill_context: bool = False
     timeout_s: float = 600.0
     stage_acceptance: bool = False
+    observation_recovery: bool = False
 
 
 class _Deadline:
@@ -80,6 +84,7 @@ def _profile_receipt(profile: LaunchProfile, catalog: SkillCatalog | None) -> di
         "skill_context": profile.skill_context,
         "timeout_s": profile.timeout_s,
         **({"stage_acceptance": True} if profile.stage_acceptance else {}),
+        **({"observation_recovery": True} if profile.observation_recovery else {}),
     }
 
 
@@ -137,6 +142,7 @@ def _score(
         "prompt_applications": applications,
         "executed_prompt_applications": [app for app in applications if app["trace_request_id"] in requests],
         "stage_acceptance": audit_stage_transition(metadata),
+        "recovery_views": audit_recovery_views(events, metadata),
         **_cloud_metrics(events, model),
     }
 
@@ -248,6 +254,9 @@ def run_rollout(
         proxy += ["--skill-context"]
     if profile.stage_acceptance:
         proxy += ["--stage-acceptance"]
+    if profile.observation_recovery:
+        proxy += ["--observation-recovery"]
+        evaluator += ["--observation-recovery"]
     evaluator += [
         "--task-suite-name", case["suite"], "--task-id", str(case["task_id"]),
         "--expected-task-name", case["task_filter"],

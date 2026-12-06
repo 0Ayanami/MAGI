@@ -138,6 +138,7 @@ class SubgoalConfig:
     skill_catalog: SkillCatalog | None = None
     skill_context: bool = False
     stage_acceptance: bool = False
+    observation_recovery: bool = False
 
 
 # ======================================================================
@@ -201,6 +202,7 @@ class SubgoalStrategy(SubgoalBaseStrategy):
         self.skill_catalog = config.skill_catalog
         self.skill_context_enabled = config.skill_context
         self.stage_acceptance_enabled = config.stage_acceptance
+        self.observation_recovery_enabled = config.observation_recovery
 
     # ------------------------------------------------------------------
     # Hooks: check-mode helpers
