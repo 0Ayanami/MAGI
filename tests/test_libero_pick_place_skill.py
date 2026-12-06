@@ -85,14 +85,16 @@ def test_task65_requires_identity_before_dispatched_placement(make_strategy):
 def test_task23_does_not_send_open_until_close_is_confirmed(make_strategy):
     strategy = make_strategy(stages=True)
     strategy._vlm_call = Mock(side_effect=['{"status":"unknown","evidence":"view blocked"}',
-                                          '{"status":"pass","evidence":"bottom drawer is flush"}'])
+                                          '{"status":"pass","evidence":"bottom drawer looks flush"}',
+                                          '{"status":"pass","evidence":"bottom drawer remains flush"}'])
     state = SessionState(episode_id=1)
     task = "close the bottom drawer of the cabinet and open the top drawer"
     close = "close the bottom drawer of the cabinet"
     assert tick(strategy, state, 10, prompt=task) == close
     assert tick(strategy, state, 15, prompt=task) == close
     assert tick(strategy, state, 20, prompt=task) == close
-    assert tick(strategy, state, 35, prompt=task) == "open the top drawer"
+    assert tick(strategy, state, 35, prompt=task) == close
+    assert tick(strategy, state, 40, prompt=task) == "open the top drawer"
     assert state.flush_actions
     strategy._decompose_and_setup.assert_not_called()
 
@@ -103,6 +105,7 @@ def test_task23_requests_and_uses_only_fresh_linked_camera_evidence(make_strateg
         '{"status":"unknown","evidence":"gripper blocks the drawer","action":"capture_recovery_view"}',
         '{"status":"unknown","evidence":"view is still blocked"}',
         '{"status":"pass","evidence":"drawer is flush in the side view"}',
+        '{"status":"pass","evidence":"drawer is still flush in a new frame"}',
     ])
     state = SessionState(episode_id=1)
     task = "close the bottom drawer of the cabinet and open the top drawer"
@@ -115,8 +118,9 @@ def test_task23_requests_and_uses_only_fresh_linked_camera_evidence(make_strateg
     obs = {"invocation_id": request_id, "step": 15, "frames": {"sideview": frame}}
     assert tick(strategy, state, 35, prompt=task, __recovery_view=obs) == close
     assert event_count(state, "recovery_tool_result") == 0
-    assert tick(strategy, state, 55, prompt=task, __recovery_view=obs | {"step": 55}) == "open the top drawer"
-    assert event_count(state, "recovery_tool_result") == 1
+    assert tick(strategy, state, 55, prompt=task, __recovery_view=obs | {"step": 55}) == close
+    assert tick(strategy, state, 60, prompt=task, __recovery_view=obs | {"step": 60}) == "open the top drawer"
+    assert event_count(state, "recovery_tool_result") == 2
     assert any("sideview" in item.get("text", "") for item in strategy._vlm_call.call_args.args[1])
     assert state.recovery_view_id is None
 

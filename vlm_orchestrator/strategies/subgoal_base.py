@@ -931,6 +931,7 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
         )
         state.next_stage_check_step = state.episode_step
         state.stage_budget_reported = False
+        state.stage_close_confirmation_pending = False
         state.recovery_view_id = None
         state.subgoals = []
         state.current_subgoal_idx = 0
@@ -1386,11 +1387,19 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
             state.recovery_view_id = state.infer_count
             state.log({"type": "recovery_tool_requested", "tool_id": RECOVERY_VIEW_TOOL,
                        "invocation_id": state.recovery_view_id, "cameras": list(RECOVERY_CAMERAS), "evidence": evidence})
+        awaiting_confirmation = False
+        if task_id == 23:
+            # The first visual positive can arrive while the drawer is still moving.
+            awaiting_confirmation = verdict == "pass" and not state.stage_close_confirmation_pending
+            state.stage_close_confirmation_pending = awaiting_confirmation
+            if awaiting_confirmation:
+                state.next_stage_check_step = state.episode_step + 5
         state.log({"type": "stage_acceptance", "task_id": task_id, "status": verdict,
                    "evidence": evidence, "subgoal_idx": state.current_subgoal_idx,
+                   **({"awaiting_confirmation": True} if awaiting_confirmation else {}),
                    **({"recovery_view_id": state.recovery_view_id, "recovery_cameras": list(extra_views)}
                       if extra_views else {})})
-        return verdict
+        return "unknown" if awaiting_confirmation else verdict
 
     @staticmethod
     def _stage_recovery_views(obs: dict, state: SessionState) -> dict[str, np.ndarray]:
