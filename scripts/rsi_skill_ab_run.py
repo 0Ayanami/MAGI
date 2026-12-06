@@ -140,9 +140,10 @@ def registration(args: argparse.Namespace, batch: Path) -> dict:
                  "from failed B episodes and isolated P6 candidates subject to paired P7 validation.",
             "order": "Alternate A/B order by the frozen case order and round. Pin each pair to the same GPU.",
             "stop": "Score five rounds (one initial round and four reruns) for each case and arm.",
-            "prompt_policy": "Deploy a schema-checked appendix only to the failed B case and an observed stage. Allow "
-                             "one same-stage format repair. Join deployed appendices to subsequent cloud requests. "
-                             "Preserve the policy on success or when a proposal is unavailable.",
+            "prompt_policy": "Stage a schema-checked appendix for the failed B case and an observed stage. Allow "
+                             "one same-stage format repair. Compare parent and candidate on the same frozen case, "
+                             "GPU and next-round catalog. Require candidate-linked applied controls and a "
+                             "failure-to-success outcome. Retain the parent if the gate cannot establish a repair.",
             "skill_policy": "Only a passed P7 result may change the experimental B catalog. "
                             "Holdouts are outside the scored cohort. Candidate activation stays inside this batch.",
         },
@@ -232,7 +233,48 @@ class Campaign:
             waves = [workers.submit(run_slot, gpu, self.cases[index::len(devices)]) for index, gpu in enumerate(devices)]
             return {case_id: outcomes for wave in waves for case_id, outcomes in wave.result().items()}
 
-    def update_prompt(self, number: int, case: dict, episode: Path, metrics: dict, policy: Path) -> Path:
+    def _gate_prompt(
+        self, number: int, case: dict, directory: Path, policy: Path, candidate: Path, catalog: Path, target: str,
+    ) -> dict:
+        from scripts.rsi_skill_ab_prompt import evaluate_prompt_pair
+        from scripts.rsi_skill_ab_rollout import RolloutIncomplete
+        from vlm_orchestrator.strategies.rsi import RSIPolicy, prompt_digest
+
+        gpu = self.frozen["gpus"][(case["order"] - 1) % len(self.frozen["gpus"])]
+        report_file = directory / "gate" / "report.json"
+        appendix_sha = prompt_digest(RSIPolicy.load(candidate).appendices[target])
+        registration = {"target": target, "appendix_sha256": appendix_sha, "gpu": gpu,
+                        "catalog_sha256": digest(catalog), "parent_policy_sha256": digest(policy),
+                        "candidate_policy_sha256": digest(candidate)}
+        if report_file.exists():
+            report = read_json(report_file)
+            if any(report[key] != value for key, value in registration.items()):
+                raise ValueError("Prompt gate changed after its pair was scored")
+            return report
+        arms = [("parent", policy), ("candidate", candidate)]
+        if (case["order"] + number) % 2:
+            arms.reverse()
+        pair, costs, errors = {}, [], {}
+        started = time.monotonic()
+        for arm, path in arms:
+            try:
+                _, stats = self.rollout(directory / "gate" / arm, case, self.profile(path, catalog), gpu)
+                pair[arm] = stats
+                costs.append(stats)
+            except RolloutIncomplete as error:
+                if self.cancel.is_set():
+                    raise
+                errors[arm] = str(error)
+
+        cost_file = directory / "gate" / "cost.json"
+        if not cost_file.exists():
+            seal(cost_file, _cost(costs, kind="prompt_gate", duration=time.monotonic() - started))
+        report = evaluate_prompt_pair(pair, target, appendix_sha)
+        report.update(registration, errors=errors)
+        seal(report_file, report)
+        return report
+
+    def update_prompt(self, number: int, case: dict, episode: Path, metrics: dict, policy: Path, catalog: Path) -> Path:
         case_id = case["case_id"]
         directory = self.batch / "updates" / f"round-{number:02d}" / "prompts" / case_id
         receipt = directory / "receipt.json"
@@ -266,9 +308,9 @@ class Campaign:
             for earlier in range(1, number):
                 previous = self.batch / "updates" / f"round-{earlier:02d}" / "prompts" / case_id / "receipt.json"
                 if previous.is_file():
-                    patch = read_json(previous)["patch"]
-                    if patch is not None:
-                        history.append({"iteration": earlier, "patch": patch})
+                    previous_record = read_json(previous)
+                    if previous_record["status"] == "deployed_case_local":
+                        history.append({"iteration": earlier, "patch": previous_record["patch"]})
             patch = None
             try:
                 submission = propose_case_prompt(
@@ -283,9 +325,15 @@ class Campaign:
                     updated = updated_policy(read_json(policy), proposal)
                     if updated != read_json(policy):
                         patch = proposal["patch"]
-                        next_policy = directory / "policy.json"
-                        seal(next_policy, updated)
-                        status = "deployed_case_local"
+                        candidate_policy = directory / "policy.json"
+                        seal(candidate_policy, updated)
+                        gate = self._gate_prompt(number, case, directory, policy, candidate_policy, catalog, patch["target"])
+                        validation = validation | {"paired_gate": gate}
+                        if gate["passed"]:
+                            next_policy = candidate_policy
+                            status = "deployed_case_local"
+                        else:
+                            status = "rejected_case_local"
                     else:
                         status = "no_change"
             except (OSError, RuntimeError, TypeError, ValueError) as error:
@@ -407,8 +455,11 @@ class Campaign:
             write_json(self.batch / "report.json", summarize(self.batch))
             if number < self.frozen["rounds"]:
                 self.skill_gate(number, outcomes)
+                next_catalog = releases.active_catalog(self.store)
                 policies = {
-                    case["case_id"]: self.update_prompt(number, case, *outcomes[case["case_id"]]["B"], policies[case["case_id"]])
+                    case["case_id"]: self.update_prompt(
+                        number, case, *outcomes[case["case_id"]]["B"], policies[case["case_id"]], next_catalog,
+                    )
                     for case in self.cases
                 }
                 write_json(self.batch / "report.json", summarize(self.batch))

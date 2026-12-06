@@ -70,6 +70,9 @@ class SessionState:
     skill_entry_id: str | None = None
     skill_context_matches: tuple[str, ...] = ()
     skill_recovery_context: SkillRecoveryContext | None = field(default=None, repr=False)
+    stage_acceptance_task: int | None = None
+    next_stage_check_step: int = 0
+    stage_budget_reported: bool = False
 
     # --- Action flush signal (forces eval client to discard cached chunk) ---
     flush_actions: bool = False

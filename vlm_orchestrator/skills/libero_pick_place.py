@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -100,7 +101,9 @@ class PickPlaceRun:
     held_width_m: float | None = None
     retry_used: bool = False
 
-    def observe(self, skill: PickPlaceSkill, obs: dict, step: int) -> tuple[str, dict] | None:
+    def observe(
+        self, skill: PickPlaceSkill, obs: dict, step: int, *, accept_grasp: Callable[[], bool] | None = None,
+    ) -> tuple[str, dict] | None:
         if step <= self.last_step:
             return None
         self.last_step = step
@@ -125,6 +128,10 @@ class PickPlaceRun:
             contact_width and self.held_width_m is not None
             and abs(width - self.held_width_m) <= _WIDTH_CHANGE_MAX_M
         ):
+            if accept_grasp is not None and not accept_grasp():
+                if elapsed >= skill.grasp_steps:
+                    return "fallback", {"reason": "grasp_identity_unconfirmed", **evidence}
+                return None
             self.phase = "place"
             self.phase_started = step
             return "transition", {"reason": "stable_contact_width_and_lift", **evidence}

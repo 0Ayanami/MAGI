@@ -21,13 +21,13 @@ GRASP = "pick the white mug"
 
 @pytest.fixture
 def make_strategy():
-    def make(*, enabled=True, hitl=None):
+    def make(*, enabled=True, hitl=None, stages=False):
         manifest = PickPlaceSkill.load(MANIFEST) if enabled else None
         initial = Mock()
         initial.process.side_effect = lambda obs, state: (obs, state)
         strategy = SubgoalStrategy(
             StrategyContext(vlm=PassthroughVLM()),
-            SubgoalConfig(check_interval=5, skill_manifest=manifest),
+            SubgoalConfig(check_interval=5, skill_manifest=manifest, stage_acceptance=stages),
             env_mode="libero",
             initial_strategy=initial,
             hitl_state=hitl,
@@ -58,6 +58,38 @@ def tick(strategy, state, step, *, prompt=TASK, z=0.2, finger=0.04, **extra):
 
 def event_count(state, kind):
     return sum(event["type"] == kind for event in state.log_entries)
+
+
+def test_task65_requires_identity_before_dispatched_placement(make_strategy):
+    strategy = make_strategy(stages=True)
+    strategy._vlm_call = Mock(side_effect=['{"status":"fail","evidence":"white mug in jaws"}',
+                                          '{"status":"pass","evidence":"red mug held between jaws"}'])
+    state = SessionState(episode_id=1)
+    task = "put the red mug on the left plate"
+    pick = "pick the red mug"
+    assert tick(strategy, state, 10, prompt=task) == pick
+    assert tick(strategy, state, 15, prompt=task, z=.24, finger=.02) == pick
+    assert tick(strategy, state, 20, prompt=task, z=.24, finger=.02) == pick
+    assert tick(strategy, state, 25, prompt=task, z=.24, finger=.02) == pick
+    assert not state.flush_actions
+    assert tick(strategy, state, 40, prompt=task, z=.24, finger=.02) == task
+    assert state.flush_actions
+    assert event_count(state, "skill_transition") == 1
+
+
+def test_task23_does_not_send_open_until_close_is_confirmed(make_strategy):
+    strategy = make_strategy(stages=True)
+    strategy._vlm_call = Mock(side_effect=['{"status":"unknown","evidence":"view blocked"}',
+                                          '{"status":"pass","evidence":"bottom drawer is flush"}'])
+    state = SessionState(episode_id=1)
+    task = "close the bottom drawer of the cabinet and open the top drawer"
+    close = "close the bottom drawer of the cabinet"
+    assert tick(strategy, state, 10, prompt=task) == close
+    assert tick(strategy, state, 15, prompt=task) == close
+    assert tick(strategy, state, 20, prompt=task) == close
+    assert tick(strategy, state, 35, prompt=task) == "open the top drawer"
+    assert state.flush_actions
+    strategy._decompose_and_setup.assert_not_called()
 
 
 def test_skill_switches_prompt_after_distinct_lifted_observations(make_strategy):

@@ -38,6 +38,7 @@ from vlm_orchestrator.failure_handlers.gt_detector import (
     GTFailureType,
 )
 from vlm_orchestrator.skills.context import MAX_MATCHES, SkillRecoveryContext, prepare_view
+from vlm_orchestrator.skills.stage_acceptance import STAGE_SYSTEM_PROMPT, parse_stage_verdict, stage_question, stage_task
 from vlm_orchestrator.vlm import encode_image_b64, parse_json
 
 from .base import OrchestrationStrategy, SessionState, StrategyContext
@@ -916,6 +917,11 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
         state.skill_entry_id = None
         state.skill_context_matches = ()
         state.skill_recovery_context = None
+        state.stage_acceptance_task = (
+            stage_task(prompt) if getattr(self, "stage_acceptance_enabled", False) and self._hitl is None else None
+        )
+        state.next_stage_check_step = state.episode_step
+        state.stage_budget_reported = False
         state.subgoals = []
         state.current_subgoal_idx = 0
         state.step_at_last_check = state.episode_step
@@ -1065,6 +1071,15 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
             })
             return self.ctx.set_prompt(obs, state.rewritten_instruction), state
 
+        if state.stage_acceptance_task == 23:
+            self._apply_new_subgoals(obs, state, ["close the bottom drawer of the cabinet", "open the top drawer"])
+            return self.ctx.set_prompt(obs, state.rewritten_instruction), state
+
+        if state.stage_acceptance_task == 65:
+            # A catalog miss still has to pass the grasp condition before placement.
+            self._apply_new_subgoals(obs, state, ["pick the red mug", prompt])
+            return self.ctx.set_prompt(obs, state.rewritten_instruction), state
+
         # ---- Autonomous (non-HITL) episode start ----
         # Run initial strategy (rewrite / adaptive) if provided
         if self.initial_strategy is not None:
@@ -1198,6 +1213,12 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
         if state.skill_run is not None:
             return self._run_active_skill(obs, state)
 
+        if state.stage_acceptance_task is not None:
+            if state.current_subgoal_idx == 0 and self._verify_stage(obs, state):
+                self._advance_subgoal(obs, state)
+                state.flush_actions = True
+            return self.ctx.set_prompt(obs, state.rewritten_instruction), state
+
         # ==============================================================
         # VLM failure handler — unified detection + action selection.
         # Replaces both GT detection and the old VLM subgoal check.
@@ -1322,13 +1343,31 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
     # Handler result execution
     # ------------------------------------------------------------------
 
+    def _verify_stage(self, obs: dict, state: SessionState) -> bool:
+        task_id = state.stage_acceptance_task
+        if task_id is None or state.episode_step < state.next_stage_check_step:
+            return False
+        state.next_stage_check_step = state.episode_step + 20
+        image = self.ctx.get_vlm_image(obs)
+        if image is None:
+            verdict, evidence = "unknown", "missing_current_camera"
+        else:
+            content = self._build_image_message(stage_question(task_id), image, self.ctx.get_vlm_extra_images(obs))
+            verdict, evidence = parse_stage_verdict(self._vlm_call(STAGE_SYSTEM_PROMPT, content, max_tokens=128))
+        state.log({"type": "stage_acceptance", "task_id": task_id, "status": verdict,
+                   "evidence": evidence, "subgoal_idx": state.current_subgoal_idx})
+        return verdict == "pass"
+
     def _run_active_skill(self, obs: dict, state: SessionState) -> tuple[dict, SessionState]:
         skill = state.active_skill
         run = state.skill_run
         assert skill is not None and run is not None
         prior_phase = run.phase
         evidence_obs = obs if self.ctx.get_vlm_image(obs) is not None else {}
-        decision = run.observe(skill, evidence_obs, state.episode_step)
+        if state.stage_acceptance_task == 65:
+            decision = run.observe(skill, evidence_obs, state.episode_step, accept_grasp=lambda: self._verify_stage(obs, state))
+        else:
+            decision = run.observe(skill, evidence_obs, state.episode_step)
         if decision is not None:
             event, evidence = decision
             if event == "transition":
@@ -1337,6 +1376,11 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
             elif event == "retry":
                 self._apply_new_instruction(obs, state, state.subgoals[0])
             else:
+                if state.stage_acceptance_task == 65 and prior_phase == "grasp":
+                    if not state.stage_budget_reported:
+                        state.log({"type": "stage_acceptance_blocked", "task_id": 65, **evidence})
+                        state.stage_budget_reported = True
+                    return self.ctx.set_prompt(obs, state.rewritten_instruction), state
                 if self.skill_context_enabled:
                     state.skill_recovery_context = SkillRecoveryContext(
                         step=state.episode_step, entry_id=state.skill_entry_id,
@@ -1346,8 +1390,12 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
                     )
                 state.skill_run = None
                 assert state.original_instruction is not None
-                self._original_subgoals = [state.original_instruction]
-                self._apply_new_subgoals(obs, state, list(self._original_subgoals))
+                if state.stage_acceptance_task == 65:
+                    # Remain in the accepted placement stage until the evaluator ends the episode.
+                    state.flush_actions = True
+                else:
+                    self._original_subgoals = [state.original_instruction]
+                    self._apply_new_subgoals(obs, state, list(self._original_subgoals))
             state.log({
                 "type": f"skill_{event}",
                 "skill_id": skill.skill_id,

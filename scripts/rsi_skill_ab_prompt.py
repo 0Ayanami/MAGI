@@ -31,6 +31,34 @@ def reachable_stages(events: list[dict]) -> tuple[str, ...]:
     return tuple(stage for stage, signals in _STAGES.items() if kinds & signals)
 
 
+def evaluate_prompt_pair(pair: dict, target: str, appendix_sha256: str) -> dict:
+    """Require a same-case rescue after executing controls linked to the new appendix."""
+    parent = pair.get("parent", {})
+    candidate = pair.get("candidate", {})
+    applied = [
+        app for app in candidate.get("executed_prompt_applications", [])
+        if app["target"] == target and app["appendix_sha256"] == appendix_sha256
+    ]
+    if not parent or not candidate:
+        reason = "incomplete_pair"
+    elif not parent.get("episode_id") or not candidate.get("episode_id") or parent["episode_id"] == candidate["episode_id"]:
+        reason = "unverified_episode_pair"
+    elif not applied:
+        reason = "candidate_appendix_not_linked_to_executed_control"
+    elif parent["success"] is not False or candidate["success"] is not True:
+        reason = "no_verified_failure_to_success"
+    elif candidate.get("stage_acceptance") is not None and candidate["stage_acceptance"]["status"] != "passed":
+        reason = "candidate_stage_acceptance_unverified"
+    else:
+        reason = "paired_repair"
+    return {
+        "passed": reason == "paired_repair", "reason": reason,
+        "target": target, "appendix_sha256": appendix_sha256, "applications": applied,
+        "parent": {k: parent.get(k) for k in ("episode_id", "file_sha256", "success", "stage_acceptance")},
+        "candidate": {k: candidate.get(k) for k in ("episode_id", "file_sha256", "success", "stage_acceptance")},
+    }
+
+
 def repairable_target(response: dict, stages: tuple[str, ...]) -> str | None:
     """Recover a single reachable edit stage without inventing a new proposal."""
     choices = response.get("choices", [])
@@ -166,6 +194,8 @@ def propose_case_prompt(
     system = (
         "Use the failed robot episode to propose one testable orchestration rule for an observed stage. "
         "Only change stage behavior using visible observations. Preserve action/sensor interfaces and stock output formats. "
+        "The monitor can only continue, advance, or request replanning. It cannot dispatch a release, reposition, "
+        "push, or insertion primitive. Abstain if the proposed fix requires an unavailable action. "
         "Generalize the rule without named objects, places, task IDs or evaluator-only information. "
         "Abstain when there is no supported change. "
         f"Make the instruction at most {_SOFT_LIMIT} characters. "

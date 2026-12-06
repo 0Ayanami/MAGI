@@ -18,7 +18,7 @@ COHORTS = ("historical_failure", "historical_success")
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "total_tokens")
 ONLINE_FIELDS = ("duration_s", "action_steps", "vlm_calls", *TOKEN_FIELDS)
 OFFLINE_FIELDS = ("duration_s", "calls", *TOKEN_FIELDS)
-OFFLINE_KINDS = ("prompt", "skill_gate")
+OFFLINE_KINDS = ("prompt", "skill_gate", "prompt_gate")
 _CASE_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 

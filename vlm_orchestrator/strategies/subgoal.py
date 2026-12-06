@@ -137,6 +137,7 @@ class SubgoalConfig:
     skill_manifest: PickPlaceSkill | None = None
     skill_catalog: SkillCatalog | None = None
     skill_context: bool = False
+    stage_acceptance: bool = False
 
 
 # ======================================================================
@@ -199,6 +200,7 @@ class SubgoalStrategy(SubgoalBaseStrategy):
         self.skill_manifest = config.skill_manifest
         self.skill_catalog = config.skill_catalog
         self.skill_context_enabled = config.skill_context
+        self.stage_acceptance_enabled = config.stage_acceptance
 
     # ------------------------------------------------------------------
     # Hooks: check-mode helpers

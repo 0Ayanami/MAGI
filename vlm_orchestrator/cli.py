@@ -563,6 +563,7 @@ def main():
         help="Directory to log rewrites as JSONL (default: no logging)",
     )
     parser.add_argument("--rsi-policy", help="Frozen RSI policy JSON for the LIBERO subgoal experiment")
+    parser.add_argument("--stage-acceptance", action="store_true", help="Use visual phase verification for LIBERO stage probes")
     skill_options = parser.add_mutually_exclusive_group()
     skill_options.add_argument("--skill-manifest", help="Explicit pick-and-place skill for LIBERO subgoal mode")
     skill_options.add_argument("--skill-catalog", help="Optional skill retrieval catalog for LIBERO subgoal mode")
@@ -625,6 +626,8 @@ def main():
     if (args.skill_manifest or args.skill_catalog) and (args.mode != "subgoal" or args.env != "libero"):
         option = "--skill-manifest" if args.skill_manifest else "--skill-catalog"
         parser.error(f"{option} requires --mode subgoal --env libero")
+    if args.stage_acceptance and (args.mode != "subgoal" or args.env != "libero"):
+        parser.error("--stage-acceptance requires --mode subgoal --env libero")
     if args.skill_context and (
         not (args.skill_manifest or args.skill_catalog) or args.failure_monitor != "vlm"
     ):
@@ -1114,6 +1117,7 @@ def _build_strategy(args):
             skill_manifest=PickPlaceSkill.load(args.skill_manifest) if getattr(args, "skill_manifest", None) else None,
             skill_catalog=SkillCatalog.load(args.skill_catalog) if getattr(args, "skill_catalog", None) else None,
             skill_context=getattr(args, "skill_context", False),
+            stage_acceptance=args.stage_acceptance,
         )
 
         initial_strategy = _build_initial_strategy(args, ctx)

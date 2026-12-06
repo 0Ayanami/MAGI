@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from vlm_orchestrator.skills.catalog import SkillCatalog
 from vlm_orchestrator.skills.distill import read_linked_episode
 from vlm_orchestrator.skills.gate import _cloud_metrics
+from vlm_orchestrator.skills.stage_acceptance import audit_stage_transition
 from vlm_orchestrator.strategies.rsi import RSIPolicy, collect_prompt_applications
 
 _CASE_FIELDS = ("task_id", "initial_state_index", "initial_state_sha256", "seed", "max_action_steps")
@@ -40,6 +41,7 @@ class LaunchProfile:
     catalog: Path | None = None
     skill_context: bool = False
     timeout_s: float = 600.0
+    stage_acceptance: bool = False
 
 
 class _Deadline:
@@ -77,6 +79,7 @@ def _profile_receipt(profile: LaunchProfile, catalog: SkillCatalog | None) -> di
         "manifest_sha256": {entry.id: entry.manifest_sha256 for entry in catalog.entries} if catalog else {},
         "skill_context": profile.skill_context,
         "timeout_s": profile.timeout_s,
+        **({"stage_acceptance": True} if profile.stage_acceptance else {}),
     }
 
 
@@ -120,6 +123,7 @@ def _score(
         ),
         None,
     )
+    applications = collect_prompt_applications(events, policy)
     return episode_path, {
         "episode": str(episode_path),
         "episode_id": episode_id,
@@ -130,7 +134,9 @@ def _score(
         "catalog_sha256": catalog.sha256 if catalog else None,
         "selected_skill": selected,
         "applied_skill": active_skill,
-        "prompt_applications": collect_prompt_applications(events, policy),
+        "prompt_applications": applications,
+        "executed_prompt_applications": [app for app in applications if app["trace_request_id"] in requests],
+        "stage_acceptance": audit_stage_transition(metadata),
         **_cloud_metrics(events, model),
     }
 
@@ -240,6 +246,8 @@ def run_rollout(
         proxy += ["--skill-catalog", str(profile.catalog)]
     if profile.skill_context:
         proxy += ["--skill-context"]
+    if profile.stage_acceptance:
+        proxy += ["--stage-acceptance"]
     evaluator += [
         "--task-suite-name", case["suite"], "--task-id", str(case["task_id"]),
         "--expected-task-name", case["task_filter"],
