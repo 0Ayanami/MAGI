@@ -2,24 +2,24 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 PROJECT_DIR check | $0 PROJECT_DIR {direct|A} GPU {smoke|tasks}"
+    echo "Usage: $0 PROJECT_DIR check | $0 PROJECT_DIR {direct|A|tools} GPU {smoke|tasks}"
 }
 if (( $# < 2 )); then usage >&2; exit 2; fi
 project=$(realpath "$1")
 mode=$2
 case "$mode" in
     check) if (( $# != 2 )); then usage >&2; exit 2; fi ;;
-    direct|A) if (( $# != 4 )); then usage >&2; exit 2; fi ;;
+    direct|A|tools) if (( $# != 4 )); then usage >&2; exit 2; fi ;;
     *) usage >&2; exit 2 ;;
 esac
 runtime="$project/runtime"
 config="$project/config/pilot.env"
 source "$config"
 repo=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
-sim_python="$runtime/sim-env/bin/python"
-policy_python="$runtime/policy-env/bin/python"
+sim_python=${ROBOCASA_SIM_PYTHON:-"$runtime/sim-env/bin/python"}
+policy_python=${ROBOCASA_POLICY_PYTHON:-"$runtime/policy-env/bin/python"}
 checkpoint="$runtime/checkpoints/$ROBOCASA_CHECKPOINT_REL"
-export PYTHONPATH="$repo"
+export PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}"
 export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl
 export XDG_CACHE_HOME="$runtime/cache" HF_HOME="$runtime/cache/huggingface"
 
@@ -62,7 +62,7 @@ case "$selection" in
     tasks) ;;
     *) usage >&2; exit 2 ;;
 esac
-if [[ "$mode" == A && -z "${VLM_API_KEY:-}" ]]; then
+if [[ "$mode" != direct && -z "${VLM_API_KEY:-}" ]]; then
     echo "Set VLM_API_KEY through the RSI credential injection path." >&2
     exit 2
 fi
@@ -76,12 +76,14 @@ cp "$config" "$result/pilot.env"
     git -C "$repo" rev-parse HEAD
     git -C "$repo" status --short
     echo "gpu=$gpu mode=$mode selection=$selection"
+    if [[ "$mode" == tools ]]; then echo 'tools=inspect_right,release_gripper'; fi
 } > "$result/run.txt"
 echo "Artifacts: $result"
 export CUDA_VISIBLE_DEVICES="$gpu" MUJOCO_EGL_DEVICE_ID="$gpu"
 export XLA_PYTHON_CLIENT_PREALLOCATE=false VOLO_QWEN_NONTHINKING=1
 export OPENPI_DATA_HOME="$runtime/cache/openpi"
-export XLA_FLAGS="${XLA_FLAGS:-} --xla_gpu_cuda_data_dir=$runtime/policy-env/lib/python3.11/site-packages/nvidia/cuda_nvcc"
+policy_env=$(dirname "$(dirname "$policy_python")")
+export XLA_FLAGS="${XLA_FLAGS:-} --xla_gpu_cuda_data_dir=$policy_env/lib/python3.11/site-packages/nvidia/cuda_nvcc"
 read -r policy_port proxy_port < <("$sim_python" - <<'PY'
 from socket import socket
 with socket() as policy, socket() as proxy:
@@ -121,7 +123,7 @@ else:
 PY
 }
 
-PYTHONPATH="$repo" "$policy_python" - "$policy_port" "$ROBOCASA_OPENPI_CONFIG" "$checkpoint" >"$result/policy.log" 2>&1 <<'PY' &
+"$policy_python" - "$policy_port" "$ROBOCASA_OPENPI_CONFIG" "$checkpoint" >"$result/policy.log" 2>&1 <<'PY' &
 import logging
 import sys
 from openpi.policies import policy_config
@@ -138,10 +140,16 @@ PY
 pids+=("$!")
 wait_port "$policy_port" "$!"
 eval_port=$policy_port
-if [[ "$mode" == A ]]; then
+eval_options=()
+if [[ "$mode" != direct ]]; then
+    recovery_mode=replan
+    if [[ "$mode" == tools ]]; then
+        recovery_mode=robocasa_tools
+        eval_options+=(--recovery-tools)
+    fi
     "$sim_python" -m vlm_orchestrator.cli --host 127.0.0.1 --port "$proxy_port" \
         --vla-port "$policy_port" --env libero --mode subgoal \
-        --failure-monitor vlm --recovery-mode replan --check-interval 40 --subgoal-timeout 9999 \
+        --failure-monitor vlm --recovery-mode "$recovery_mode" --check-interval 40 --subgoal-timeout 9999 \
         --vlm-model "$ROBOCASA_QWEN_MODEL" --vlm-base-url "$ROBOCASA_QWEN_URL" \
         --log-dir "$result/proxy" >"$result/proxy.log" 2>&1 &
     pids+=("$!")
@@ -152,4 +160,5 @@ fi
     --port "$eval_port" --tasks "${tasks[@]}" --split "$ROBOCASA_SPLIT" \
     --seed "$ROBOCASA_SEED" --num-trials 1 --official-horizon \
     --replan-steps "$ROBOCASA_REPLAN_STEPS" --log-dir "$result/eval" \
+    "${eval_options[@]}" \
     2>&1 | tee "$result/eval.log"

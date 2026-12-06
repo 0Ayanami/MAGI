@@ -307,6 +307,7 @@ def main():
             "replan", "replan_grasp", "grasp",
             "place", "replan_place",          # place-only analogs
             "tools", "replan_tools",           # combined grasp + place
+            "robocasa_tools",
             # Signal handler modes (hardcoded recovery policy)
             "retry", "template", "vlm", "vlm_grasp",
             # GT handler modes
@@ -736,6 +737,7 @@ def main():
         "replan", "replan_grasp", "grasp",
         "place", "replan_place",
         "tools", "replan_tools",
+        "robocasa_tools",
     )
     _SIGNAL_RECOVERY_MODES = ("retry", "template", "vlm", "vlm_grasp")
     _GT_RECOVERY_MODES = ("grasp_first", "place_first", "tools_first")

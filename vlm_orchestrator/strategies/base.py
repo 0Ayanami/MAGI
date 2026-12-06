@@ -73,6 +73,9 @@ class SessionState:
 
     # --- Action flush signal (forces eval client to discard cached chunk) ---
     flush_actions: bool = False
+    robocasa_inspect_request: int | None = None
+    robocasa_release_request: int | None = None
+    robocasa_called_tools: set[str] = field(default_factory=set)
 
     # --- Frame-level orchestrator metadata (for annotated video) ---
     frame_edited: bool = False

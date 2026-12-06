@@ -81,6 +81,7 @@ def parse_args():
                     help="Enable depth rendering for grasp tool support")
     p.add_argument("--send-gt-state", action="store_true", default=False,
                     help="Send GT state for proxy's GT failure detector")
+    p.add_argument("--recovery-tools", action="store_true", help="Accept the RoboCasa-specific tool action interface")
     args = p.parse_args()
     if args.tasks and args.max_tasks != 0:
         p.error("--max-tasks applies only to --task-set")
@@ -306,6 +307,7 @@ def eval_task(
     enable_depth: bool = False,
     official_horizon: bool = False,
     record_initial_state: bool = False,
+    recovery_tools: bool = False,
 ) -> dict:
     """Evaluate one RoboCasa task.
 
@@ -351,6 +353,8 @@ def eval_task(
             success = False
             steps = 0
             replay_images = []
+            applied_tools = []
+            active_tool = None
             ep_start = time.time()
 
             for t in range(horizon):
@@ -367,6 +371,8 @@ def eval_task(
                 # replan_steps=5 → without this, proxy fallback misestimates
                 # by ~60%).
                 wire_obs["__step"] = t
+                if recovery_tools:
+                    wire_obs["__robocasa_tools"] = True
 
                 if save_video and t % 2 == 0:
                     replay_images.append(wire_obs["observation/image"])
@@ -374,6 +380,12 @@ def eval_task(
                 if not action_plan:
                     response = client.infer(wire_obs)
                     action_chunk = response["actions"]
+                    active_tool = response.get("orchestrator_robocasa_tool")
+                    if active_tool is not None and (
+                        not recovery_tools or active_tool.get("name") != "release_gripper"
+                        or np.shape(action_chunk) != (5, 12) or np.any(action_chunk)
+                    ):
+                        raise ValueError("Invalid RoboCasa release_gripper action chunk")
 
                     # Handle orchestrator flush signal
                     if response.get("orchestrator_flush_actions"):
@@ -390,6 +402,8 @@ def eval_task(
                     action = np.concatenate([action, np.zeros(12 - len(action))])
                 action = convert_action(action)
                 obs, reward, done, truncated, info = env.step(action)
+                if active_tool is not None and (not applied_tools or applied_tools[-1]["call_id"] != active_tool["call_id"]):
+                    applied_tools.append(active_tool | {"first_applied_step": t})
                 steps = t + 1
                 success = bool(info["success"] if record_initial_state else info.get("success", False))
 
@@ -404,6 +418,7 @@ def eval_task(
                 "steps": steps,
                 "duration_s": round(ep_time, 1),
                 "instruction": task_lang,
+                **({"applied_recovery_tools": applied_tools} if recovery_tools else {}),
                 **evidence,
             })
 
@@ -498,6 +513,7 @@ def main():
                 enable_depth=args.enable_depth,
                 official_horizon=args.official_horizon,
                 record_initial_state=record_initial_state,
+                recovery_tools=args.recovery_tools,
             )
             all_results.append(result)
             total_succ += result["successes"]

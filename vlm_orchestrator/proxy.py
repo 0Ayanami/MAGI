@@ -671,7 +671,7 @@ class OrchestratorProxy:
                     "observation/camera_",
                     "gt_seg/",
                 )
-                _STRIP_EXACT = {"gt_state", "ground_truth_done"}
+                _STRIP_EXACT = {"gt_state", "ground_truth_done", "__robocasa_tools"}
                 vla_obs = {
                     k: v for k, v in obs.items()
                     if (
@@ -685,7 +685,13 @@ class OrchestratorProxy:
                 # ---- grasp_with_tool: bypass VLA ----
                 # When a planned grasp is active, generate actions
                 # locally instead of forwarding to the VLA server.
-                if (
+                if state.robocasa_release_request is not None and obs.get("__robocasa_tools") is True:
+                    action_source = "release_gripper"
+                    response = {"actions": np.zeros((5, 12), dtype=np.float32),
+                                "orchestrator_robocasa_tool": {"name": action_source,
+                                                               "call_id": state.robocasa_release_request}}
+                    state.robocasa_release_request = None
+                elif (
                     getattr(state, "grasp_tool_active", False)
                     and state.grasp_tool_executor is not None
                 ):

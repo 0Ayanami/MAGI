@@ -22,8 +22,10 @@ from vlm_orchestrator.failure_handlers.base import (
     HandlerResult,
     ACTION_CONTINUE,
     ACTION_GRASP,
+    ACTION_INSPECT_RIGHT,
     ACTION_NEXT,
     ACTION_PLACE,
+    ACTION_RELEASE_GRIPPER,
     ACTION_REPLAN,
     STATUS_FAILURE,
 )
@@ -916,6 +918,9 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
         state.skill_entry_id = None
         state.skill_context_matches = ()
         state.skill_recovery_context = None
+        state.robocasa_inspect_request = None
+        state.robocasa_release_request = None
+        state.robocasa_called_tools.clear()
         state.subgoals = []
         state.current_subgoal_idx = 0
         state.step_at_last_check = state.episode_step
@@ -1524,6 +1529,21 @@ class SubgoalBaseStrategy(OrchestrationStrategy):
                         "  📍 Place tool failed to start — "
                         "continuing with current subgoal"
                     )
+
+        elif result.action in (ACTION_INSPECT_RIGHT, ACTION_RELEASE_GRIPPER):
+            allowed = (obs.get("__robocasa_tools") is True and result.action not in state.robocasa_called_tools
+                       and (result.action == ACTION_INSPECT_RIGHT or result.status == STATUS_FAILURE))
+            if not allowed:
+                state.log({"type": "robocasa_tool_rejected", "tool": result.action})
+                return obs, state
+            state.robocasa_called_tools.add(result.action)
+            if result.action == ACTION_INSPECT_RIGHT:
+                state.robocasa_inspect_request = state.infer_count
+            else:
+                state.robocasa_release_request = state.infer_count
+                state.flush_actions = True
+            state.log({"type": "robocasa_tool_requested", "tool": result.action,
+                       "call_id": state.infer_count, "reason": result.reason})
 
         elif result.action == ACTION_CONTINUE:
             # Nothing to do — keep working
